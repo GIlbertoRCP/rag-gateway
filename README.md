@@ -141,6 +141,19 @@ Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transf
   - Cold pass p95 `112.00 ms` -> Warm cache p95 **`10.34 ms`** (**10.83x faster**, `100%` hit rate).
   - Live paraphrase verification: `"Does vitamin D deficiency increase the risk of developing multiple sclerosis?"` (`51.63 ms`, miss) -> `"Is low vitamin D associated with a higher likelihood of multiple sclerosis?"` (**`4.46 ms`, cosine sim `0.9365`**, `$0.00` token cost).
 
+**Zero-Shot Cross-Domain Generalization — BEIR NFCorpus (3,633 Docs, 323 Queries, Unchanged Parameters)** ([`beir_nfcorpus_adaptive_report.md`](eval/reports/beir_nfcorpus_adaptive_report.md)):
+*(Note: NFCorpus averages ~38 relevant documents per query, capping theoretical Recall@5 near ~0.15; MRR@10 measures top-rank precision.)*
+
+| Mode | NFCorpus Recall@5 | NFCorpus MRR@10 | Rerank % | p50 (ms) | p95 (ms) | Avg Rerank (ms) |
+|------|------------------:|----------------:|---------:|---------:|---------:|----------------:|
+| `bm25` | 0.080 | 0.363 | 0.0% | **9.10** | **31.17** | 0.00 |
+| `dense` (`bge-small-en-v1.5`) | 0.109 | 0.534 | 0.0% | 38.88 | 43.97 | 0.00 |
+| `hybrid_rrf` (weighted `0.25/0.75`) | 0.117 | 0.525 | 0.0% | 31.04 | 44.32 | 0.00 |
+| `hybrid_rerank` (always-on `jina-turbo`) | 0.124 | 0.561 | 100.0% | 275.71 | 402.18 | 240.52 |
+| **`hybrid_adaptive` (confidence-gated)** | **0.125** | **0.563** | **88.9%** | 254.46 | **332.80** | **200.52** |
+
+- **Zero-Shot Transfer Confirmed:** Without retuning a single weight or threshold, weighted SQL RRF (`0.25/0.75`) beat `dense` by **+7.3% relative Recall@5** (`0.117` vs `0.109`) at identical p95 latency (`44.32 ms` vs `43.97 ms`), and `hybrid_adaptive` automatically adapted to NFCorpus's broader multi-doc ambiguity (escalating to reranking on `88.9%` of queries vs `53.0%` on SciFact) to achieve **#1 Recall@5 (`0.125`) and #1 MRR@10 (`0.563`) on both BEIR domains** while shaving `-69.4 ms` off always-on rerank p95 latency.
+
 #### B. Semantic Cache Threshold Sweep (`0.82`–`0.98`) & Lexical Polarity/Numeric Guard
 Evaluated on 50 biomedical pairs ([`eval/datasets/cache_pairs.jsonl`](eval/datasets/cache_pairs.jsonl): 20 paraphrases, 20 hard-negative antonyms/negations/gene-swaps, 10 unrelated) using live `BAAI/bge-small-en-v1.5` ONNX + Redis Stack HNSW:
 
