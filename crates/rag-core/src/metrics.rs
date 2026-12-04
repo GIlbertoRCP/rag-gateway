@@ -45,6 +45,8 @@ pub struct MetricsSnapshot {
     pub ttft_latency: LatencySnapshot,
     pub adaptive_rerank_triggered: u64,
     pub adaptive_rerank_skipped: u64,
+    pub cache_circuit_bypasses: u64,
+    pub cache_circuit_state: String,
 }
 
 impl MetricsSnapshot {
@@ -68,6 +70,8 @@ impl MetricsSnapshot {
             adaptive_rerank_triggered: self.adaptive_rerank_triggered,
             adaptive_rerank_skipped: self.adaptive_rerank_skipped,
             ttft_latency: Some(self.ttft_latency.to_proto()),
+            cache_circuit_bypasses: self.cache_circuit_bypasses,
+            cache_circuit_state: self.cache_circuit_state.clone(),
         }
     }
 }
@@ -110,6 +114,7 @@ pub struct MetricsRegistry {
     tokens_saved: AtomicU64,
     adaptive_rerank_triggered: AtomicU64,
     adaptive_rerank_skipped: AtomicU64,
+    cache_circuit_bypasses: AtomicU64,
     histograms: Mutex<StageHistograms>,
 }
 
@@ -131,6 +136,7 @@ impl MetricsRegistry {
             tokens_saved: AtomicU64::new(0),
             adaptive_rerank_triggered: AtomicU64::new(0),
             adaptive_rerank_skipped: AtomicU64::new(0),
+            cache_circuit_bypasses: AtomicU64::new(0),
             histograms: Mutex::new(StageHistograms::new()),
         }
     }
@@ -146,6 +152,10 @@ impl MetricsRegistry {
         } else {
             self.adaptive_rerank_skipped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn record_cache_circuit_bypass(&self) {
+        self.cache_circuit_bypasses.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_query(
@@ -212,6 +222,8 @@ impl MetricsRegistry {
             ttft_latency: snap_hist(&h.ttft),
             adaptive_rerank_triggered: self.adaptive_rerank_triggered.load(Ordering::Relaxed),
             adaptive_rerank_skipped: self.adaptive_rerank_skipped.load(Ordering::Relaxed),
+            cache_circuit_bypasses: self.cache_circuit_bypasses.load(Ordering::Relaxed),
+            cache_circuit_state: "closed".to_string(),
         }
     }
 }

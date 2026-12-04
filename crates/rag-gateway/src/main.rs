@@ -3,16 +3,16 @@
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rag_cache::RedisBackend;
+use rag_cache::{RedisBackend, SemanticCacheHit};
 use rag_core::cache_guard::check_semantic_cache_safety;
 use rag_core::chunker::chunk_document;
 use rag_core::citation::verify_citations;
 use rag_core::{
-    should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, GatewayConfig, MetricsRegistry,
-    RetrievalMode, StageLatenciesMs, TokenBucketLimiter, TokenUsage,
+    should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, CircuitBreaker, GatewayConfig,
+    MetricsRegistry, RetrievalMode, StageLatenciesMs, TokenBucketLimiter, TokenUsage,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
@@ -39,6 +39,7 @@ struct GatewayService {
     reranker: Arc<dyn Reranker>,
     llm: Arc<dyn LlmGenerator>,
     limiter: Arc<TokenBucketLimiter>,
+    cache_cb: Arc<CircuitBreaker>,
     metrics: Arc<MetricsRegistry>,
 }
 
@@ -70,6 +71,84 @@ impl GatewayService {
             body_id.to_string()
         } else {
             "anonymous".to_string()
+        }
+    }
+
+    async fn lookup_cache_guarded(
+        &self,
+        embedding: &[f32],
+        mode: RetrievalMode,
+        threshold_override: Option<f64>,
+    ) -> Option<SemanticCacheHit> {
+        if !self.cache_cb.allow_request() {
+            self.metrics.record_cache_circuit_bypass();
+            return None;
+        }
+        let timeout = Duration::from_millis(self.cfg.cache_op_timeout_ms);
+        match tokio::time::timeout(
+            timeout,
+            self.cache
+                .lookup_semantic_cache(embedding, mode, threshold_override),
+        )
+        .await
+        {
+            Ok(Ok(hit)) => {
+                self.cache_cb.record_success();
+                hit
+            }
+            Ok(Err(e)) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(
+                    circuit_state = self.cache_cb.state().as_str(),
+                    "Redis semantic cache lookup failed; failing open: {e}"
+                );
+                None
+            }
+            Err(_) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(
+                    circuit_state = self.cache_cb.state().as_str(),
+                    timeout_ms = self.cfg.cache_op_timeout_ms,
+                    "Redis semantic cache lookup timed out; failing open"
+                );
+                None
+            }
+        }
+    }
+
+    async fn store_cache_guarded(
+        &self,
+        query_text: &str,
+        embedding: &[f32],
+        mode: RetrievalMode,
+        payload: &CachedAnswer,
+    ) {
+        if !self.cache_cb.allow_request() {
+            return;
+        }
+        let timeout = Duration::from_millis(self.cfg.cache_op_timeout_ms);
+        match tokio::time::timeout(
+            timeout,
+            self.cache
+                .store_semantic_cache(query_text, embedding, mode, payload),
+        )
+        .await
+        {
+            Ok(Ok(())) => self.cache_cb.record_success(),
+            Ok(Err(e)) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(
+                    circuit_state = self.cache_cb.state().as_str(),
+                    "Redis semantic cache store failed: {e}"
+                );
+            }
+            Err(_) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(
+                    circuit_state = self.cache_cb.state().as_str(),
+                    "Redis semantic cache store timed out"
+                );
+            }
         }
     }
 }
@@ -121,116 +200,108 @@ impl RagGateway for GatewayService {
             .then_some(body.cache_threshold_override);
         if !body.bypass_cache {
             let cache_start = Instant::now();
-            match self
-                .cache
-                .lookup_semantic_cache(&query_embedding, mode, threshold_override)
+            if let Some(hit) = self
+                .lookup_cache_guarded(&query_embedding, mode, threshold_override)
                 .await
             {
-                Ok(Some(hit)) => {
-                    let guard_rejected = if self.cfg.semantic_cache_polarity_guard {
-                        check_semantic_cache_safety(&query_text, &hit.cached_query).err()
-                    } else {
-                        None
+                let guard_rejected = if self.cfg.semantic_cache_polarity_guard {
+                    check_semantic_cache_safety(&query_text, &hit.cached_query).err()
+                } else {
+                    None
+                };
+                if let Some(reason) = guard_rejected {
+                    latencies.cache_ms = elapsed_ms(cache_start);
+                    tracing::info!(
+                        %request_id,
+                        similarity = hit.similarity,
+                        ?reason,
+                        "Semantic cache polarity guard blocked potential false-positive collision"
+                    );
+                } else {
+                    latencies.cache_ms = elapsed_ms(cache_start);
+                    latencies.total_ms = elapsed_ms(total_start);
+
+                    let saved_tokens = u64::from(hit.answer.original_prompt_tokens)
+                        + u64::from(hit.answer.original_completion_tokens);
+                    let saved_cost = hit.answer.original_cost_usd;
+
+                    self.metrics.record_query(
+                        true,
+                        &latencies,
+                        &TokenUsage::default(),
+                        saved_tokens,
+                        saved_cost,
+                    );
+
+                    let retrieved_ids: Vec<String> = hit
+                        .answer
+                        .retrieved_chunks
+                        .iter()
+                        .map(|c| c.chunk_id.clone())
+                        .collect();
+                    let cited_ids: Vec<String> = hit
+                        .answer
+                        .citations
+                        .iter()
+                        .map(|c| c.chunk_id.clone())
+                        .collect();
+
+                    let log_entry = QueryLogInsert {
+                        request_id,
+                        client_id: client_id.clone(),
+                        query_text: query_text.clone(),
+                        retrieval_mode: mode,
+                        cache_hit: true,
+                        cache_similarity: hit.similarity,
+                        top_k: top_k as i32,
+                        retrieved_chunk_ids: retrieved_ids,
+                        cited_chunk_ids: cited_ids,
+                        grounding_score: hit.answer.citation_grounding_score,
+                        latencies: latencies.clone(),
+                        token_usage: TokenUsage::default(),
+                        sampled_for_audit: false,
                     };
-                    if let Some(reason) = guard_rejected {
-                        latencies.cache_ms = elapsed_ms(cache_start);
-                        tracing::info!(
-                            %request_id,
-                            similarity = hit.similarity,
-                            ?reason,
-                            "Semantic cache polarity guard blocked potential false-positive collision"
-                        );
-                    } else {
-                        latencies.cache_ms = elapsed_ms(cache_start);
-                        latencies.total_ms = elapsed_ms(total_start);
 
-                        let saved_tokens = u64::from(hit.answer.original_prompt_tokens)
-                            + u64::from(hit.answer.original_completion_tokens);
-                        let saved_cost = hit.answer.original_cost_usd;
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = store.insert_query_log(&log_entry).await {
+                            tracing::error!(%request_id, "Failed to persist cache-hit query log: {e}");
+                        }
+                    });
 
-                        self.metrics.record_query(
-                            true,
-                            &latencies,
-                            &TokenUsage::default(),
-                            saved_tokens,
-                            saved_cost,
-                        );
+                    tracing::info!(
+                        %request_id,
+                        %client_id,
+                        mode = %mode,
+                        cache_hit = true,
+                        similarity = hit.similarity,
+                        total_ms = latencies.total_ms,
+                        "Served query from Redis semantic cache"
+                    );
 
-                        let retrieved_ids: Vec<String> = hit
+                    return Ok(Response::new(QueryResponse {
+                        request_id: request_id.to_string(),
+                        answer: hit.answer.answer,
+                        retrieval_mode_used: mode.to_proto() as i32,
+                        cache_hit: true,
+                        cache_similarity: hit.similarity,
+                        retrieved_chunks: hit
                             .answer
                             .retrieved_chunks
                             .iter()
-                            .map(|c| c.chunk_id.clone())
-                            .collect();
-                        let cited_ids: Vec<String> = hit
-                            .answer
-                            .citations
-                            .iter()
-                            .map(|c| c.chunk_id.clone())
-                            .collect();
-
-                        let log_entry = QueryLogInsert {
-                            request_id,
-                            client_id: client_id.clone(),
-                            query_text: query_text.clone(),
-                            retrieval_mode: mode,
-                            cache_hit: true,
-                            cache_similarity: hit.similarity,
-                            top_k: top_k as i32,
-                            retrieved_chunk_ids: retrieved_ids,
-                            cited_chunk_ids: cited_ids,
-                            grounding_score: hit.answer.citation_grounding_score,
-                            latencies: latencies.clone(),
-                            token_usage: TokenUsage::default(),
-                            sampled_for_audit: false,
-                        };
-
-                        let store = self.store.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = store.insert_query_log(&log_entry).await {
-                                tracing::error!(%request_id, "Failed to persist cache-hit query log: {e}");
-                            }
-                        });
-
-                        tracing::info!(
-                            %request_id,
-                            %client_id,
-                            mode = %mode,
-                            cache_hit = true,
-                            similarity = hit.similarity,
-                            total_ms = latencies.total_ms,
-                            "Served query from Redis semantic cache"
-                        );
-
-                        return Ok(Response::new(QueryResponse {
-                            request_id: request_id.to_string(),
-                            answer: hit.answer.answer,
-                            retrieval_mode_used: mode.to_proto() as i32,
-                            cache_hit: true,
-                            cache_similarity: hit.similarity,
-                            retrieved_chunks: hit
-                                .answer
-                                .retrieved_chunks
-                                .iter()
-                                .map(|c| c.to_proto())
-                                .collect(),
-                            citations: hit.answer.citations.iter().map(|c| c.to_proto()).collect(),
-                            citation_grounding_score: hit.answer.citation_grounding_score,
-                            invalid_citations: hit.answer.invalid_citations,
-                            latencies: Some(latencies.to_proto()),
-                            token_usage: Some(TokenUsage::default().to_proto()),
-                            sampled_for_audit: false,
-                            reranker_triggered: hit.answer.reranker_triggered,
-                        }));
-                    }
+                            .map(|c| c.to_proto())
+                            .collect(),
+                        citations: hit.answer.citations.iter().map(|c| c.to_proto()).collect(),
+                        citation_grounding_score: hit.answer.citation_grounding_score,
+                        invalid_citations: hit.answer.invalid_citations,
+                        latencies: Some(latencies.to_proto()),
+                        token_usage: Some(TokenUsage::default().to_proto()),
+                        sampled_for_audit: false,
+                        reranker_triggered: hit.answer.reranker_triggered,
+                    }));
                 }
-                Ok(None) => {
-                    latencies.cache_ms = elapsed_ms(cache_start);
-                }
-                Err(e) => {
-                    latencies.cache_ms = elapsed_ms(cache_start);
-                    tracing::warn!(%request_id, "Semantic cache lookup failed; continuing on cache miss: {e}");
-                }
+            } else {
+                latencies.cache_ms = elapsed_ms(cache_start);
             }
         }
 
@@ -369,13 +440,8 @@ impl RagGateway for GatewayService {
         // requests immediately benefit; persist Postgres log -> then enqueue audit stream in background
         // (preserving the audit_results -> query_logs foreign key constraint).
         if !body.bypass_cache && !body.cache_read_only {
-            if let Err(e) = self
-                .cache
-                .store_semantic_cache(&query_text, &query_embedding, mode, &cached_payload)
-                .await
-            {
-                tracing::warn!(%request_id, "Failed to populate semantic cache: {e}");
-            }
+            self.store_cache_guarded(&query_text, &query_embedding, mode, &cached_payload)
+                .await;
         }
 
         let audit_event = sampled_for_audit.then(|| AuditEvent {
@@ -482,9 +548,8 @@ impl RagGateway for GatewayService {
 
             if !body.bypass_cache {
                 let cache_start = Instant::now();
-                if let Ok(Some(hit)) = svc
-                    .cache
-                    .lookup_semantic_cache(&query_embedding, mode, threshold_override)
+                if let Some(hit) = svc
+                    .lookup_cache_guarded(&query_embedding, mode, threshold_override)
                     .await
                 {
                     let guard_rejected = if svc.cfg.semantic_cache_polarity_guard {
@@ -731,9 +796,7 @@ impl RagGateway for GatewayService {
             };
 
             if !body.bypass_cache && !body.cache_read_only {
-                let _ = svc
-                    .cache
-                    .store_semantic_cache(&query_text, &query_embedding, mode, &cached_payload)
+                svc.store_cache_guarded(&query_text, &query_embedding, mode, &cached_payload)
                     .await;
             }
 
@@ -864,7 +927,9 @@ impl RagGateway for GatewayService {
         &self,
         _request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
-        Ok(Response::new(self.metrics.snapshot().to_proto()))
+        let mut snap = self.metrics.snapshot();
+        snap.cache_circuit_state = self.cache_cb.state().as_str().to_string();
+        Ok(Response::new(snap.to_proto()))
     }
 
     async fn health_check(
@@ -872,7 +937,9 @@ impl RagGateway for GatewayService {
         _request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
         let postgres_ok = self.store.ping().await;
-        let redis_ok = self.cache.ping().await;
+        let redis_ok = tokio::time::timeout(Duration::from_secs(1), self.cache.ping())
+            .await
+            .unwrap_or(false);
         Ok(Response::new(HealthCheckResponse {
             healthy: postgres_ok && redis_ok,
             postgres_ok,
@@ -931,6 +998,10 @@ async fn main() -> Result<()> {
         limiter: Arc::new(TokenBucketLimiter::new(
             cfg.rate_limit_capacity,
             cfg.rate_limit_refill_per_sec,
+        )),
+        cache_cb: Arc::new(CircuitBreaker::new(
+            cfg.cache_cb_failure_threshold,
+            Duration::from_secs(cfg.cache_cb_cooldown_secs),
         )),
         metrics: Arc::new(MetricsRegistry::new()),
         cfg,

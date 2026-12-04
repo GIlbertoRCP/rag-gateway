@@ -179,6 +179,18 @@ Isolates Rust gRPC + PostgreSQL `pgvector`/FTS + Redis Stack + `rag-worker` over
   - **Warm Redis Stack semantic cache (`100%` hit):** **`12,260.7 req/s`** (**88.5x throughput**), `p50 = 1.05 ms`, **`p95 = 2.14 ms`** (**85.6x faster**), `p99 = 2.81 ms` (`0` errors)
 - **Async Faithfulness Auditor (`rag-worker`):** `815 / 815` sampled live requests consumed via Redis Streams `XREADGROUP`, audited (`avg_faithfulness = 0.932`, `avg_citation_coverage = 0.998`), and persisted to Postgres `audit_results` off the critical path.
 
+#### D. Production Resilience & Live Chaos Test (Redis Outage + Self-Healing Recovery)
+To guarantee zero-downtime degradation when the semantic cache layer fails, `rag-gateway` wraps all Redis cache operations in a lock-free `CircuitBreaker` (`Closed` / `Open` / `HalfOpen`, `crates/rag-core/src/circuit_breaker.rs`) with per-op `tokio::time::timeout` (`CACHE_OP_TIMEOUT_MS=250`), while `rag-worker` runs periodic `XAUTOCLAIM` crash recovery for stale PEL entries and routes poison-pill messages exceeding `AUDIT_MAX_RETRIES` to a Redis Dead-Letter Queue (`rag:audit:dlq`).
+
+**Live 3-Phase Redis Outage Chaos Test (`ENABLE_ONNX=true`, `CACHE_CB_FAILURE_THRESHOLD=3`, `CACHE_CB_COOLDOWN_SECS=5`):**
+1. **Dependency Failure Detection (`docker compose stop redis`):** `ragctl health` immediately reports `healthy=false`, `postgres_ok=true`, `redis_ok=false`.
+2. **Zero-Error Fail-Open Under Load (`ragctl bench --mode dense --concurrency 4 --requests 20`):**
+   - **20 / 20 succeeded (`0` errors)** at `32.0 req/s` (`p50 = 80.77 ms`).
+   - Initial requests hit the `250 ms` timeout ceiling (`cache p95 = 251.65 ms`) and trip the breaker `open`; the remaining **16 / 20 requests bypass Redis in `0.00 ms`** (`cache p50 = 0.00 ms`, `Cache Circuit Breaker : open (16 fail-open bypasses)`), serving grounded answers directly from PostgreSQL `pgvector`.
+3. **Automatic Self-Healing Recovery (`docker compose start redis`):**
+   - After the 5s cooldown, the `HalfOpen` probe automatically detects the wiped ephemeral RediSearch HNSW index (`no such index`), recreates `idx:rag_cache` (and `rag-auditors` on `NOGROUP`), and closes the breaker (`Cache Circuit Breaker : closed`).
+   - The very next query returns a live Redis semantic cache **HIT (`sim=1.0000`)** in **`5.37 ms` total** (`cache = 0.71 ms`, `0` tokens, `$0.000000`).
+
 ---
 
 ## Switching to Live ONNX Models & OpenRouter / vLLM

@@ -123,7 +123,7 @@ impl RedisBackend {
             mode.as_redis_tag()
         );
 
-        let val: Value = redis::cmd("FT.SEARCH")
+        let val: Value = match redis::cmd("FT.SEARCH")
             .arg(CACHE_INDEX_NAME)
             .arg(&filter)
             .arg("PARAMS")
@@ -142,7 +142,21 @@ impl RedisBackend {
             .arg(2)
             .query_async(&mut conn)
             .await
-            .map_err(|e| RagError::Cache(format!("FT.SEARCH semantic cache lookup failed: {e}")))?;
+        {
+            Ok(v) => v,
+            Err(e) if e.to_string().to_ascii_lowercase().contains("no such index") => {
+                tracing::warn!(
+                    "RediSearch index '{CACHE_INDEX_NAME}' missing (ephemeral Redis restart); recreating"
+                );
+                self.ensure_semantic_index().await?;
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(RagError::Cache(format!(
+                    "FT.SEARCH semantic cache lookup failed: {e}"
+                )));
+            }
+        };
 
         let Some(fields) = parse_ft_search_top1(&val) else {
             return Ok(None);
@@ -268,7 +282,7 @@ impl RedisBackend {
         block_ms: usize,
     ) -> RagResult<Vec<StreamAuditMessage>> {
         let mut conn = self.conn.clone();
-        let val: Value = redis::cmd("XREADGROUP")
+        let val: Value = match redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(group)
             .arg(consumer)
@@ -281,7 +295,17 @@ impl RedisBackend {
             .arg(">")
             .query_async(&mut conn)
             .await
-            .map_err(|e| RagError::Cache(format!("XREADGROUP failed: {e}")))?;
+        {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("NOGROUP") => {
+                tracing::warn!(
+                    "Redis consumer group '{group}' missing (ephemeral Redis restart); recreating"
+                );
+                self.ensure_consumer_group(group).await?;
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(RagError::Cache(format!("XREADGROUP failed: {e}"))),
+        };
 
         Ok(parse_xreadgroup_messages(&val))
     }
@@ -297,6 +321,68 @@ impl RedisBackend {
             .await
             .map_err(|e| RagError::Cache(format!("XACK failed: {e}")))?;
         Ok(())
+    }
+
+    /// Reclaims stale unacknowledged entries from crashed workers via `XAUTOCLAIM`.
+    pub async fn reclaim_stale_audits(
+        &self,
+        group: &str,
+        consumer: &str,
+        min_idle_ms: u64,
+        count: usize,
+    ) -> RagResult<Vec<StreamAuditMessage>> {
+        let mut conn = self.conn.clone();
+        let val: Value = match redis::cmd("XAUTOCLAIM")
+            .arg(&self.stream_key)
+            .arg(group)
+            .arg(consumer)
+            .arg(min_idle_ms)
+            .arg("0-0")
+            .arg("COUNT")
+            .arg(count)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("NOGROUP") => {
+                tracing::warn!(
+                    "Redis consumer group '{group}' missing during XAUTOCLAIM; recreating"
+                );
+                self.ensure_consumer_group(group).await?;
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(RagError::Cache(format!("XAUTOCLAIM failed: {e}"))),
+        };
+        Ok(parse_xautoclaim_messages(&val))
+    }
+
+    /// Routes poison-pill events that exceeded max retries to a Redis Dead-Letter Queue stream.
+    pub async fn send_to_dlq(
+        &self,
+        dlq_key: &str,
+        original_stream_id: &str,
+        event: &AuditEvent,
+        error_reason: &str,
+    ) -> RagResult<String> {
+        let mut conn = self.conn.clone();
+        let payload = serde_json::to_string(event)
+            .map_err(|e| RagError::Cache(format!("serialize DLQ audit event failed: {e}")))?;
+        let id: String = redis::cmd("XADD")
+            .arg(dlq_key)
+            .arg("MAXLEN")
+            .arg("~")
+            .arg(10_000)
+            .arg("*")
+            .arg("original_id")
+            .arg(original_stream_id)
+            .arg("error")
+            .arg(error_reason)
+            .arg("payload")
+            .arg(&payload)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| RagError::Cache(format!("XADD DLQ failed: {e}")))?;
+        Ok(id)
     }
 }
 
@@ -342,6 +428,22 @@ fn parse_ft_search_top1(val: &Value) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
+/// Parses RESP2 `XAUTOCLAIM` response: `[next_start_id, [[entry_id, [field, val, ...]], ...], deleted_ids]`.
+fn parse_xautoclaim_messages(val: &Value) -> Vec<StreamAuditMessage> {
+    let mut out = Vec::new();
+    let Value::Array(parts) = val else {
+        return out;
+    };
+    if parts.len() < 2 {
+        return out;
+    }
+    let Value::Array(entries) = &parts[1] else {
+        return out;
+    };
+    parse_stream_entries(entries, &mut out);
+    out
+}
+
 /// Parses RESP2 `XREADGROUP` response: `[[stream_key, [[entry_id, [field, val, ...]], ...]]]`.
 fn parse_xreadgroup_messages(val: &Value) -> Vec<StreamAuditMessage> {
     let mut out = Vec::new();
@@ -358,38 +460,42 @@ fn parse_xreadgroup_messages(val: &Value) -> Vec<StreamAuditMessage> {
         let Value::Array(entries) = &stream_parts[1] else {
             continue;
         };
-        for entry in entries {
-            let Value::Array(entry_parts) = entry else {
-                continue;
-            };
-            if entry_parts.len() < 2 {
-                continue;
-            }
-            let Some(stream_id) = value_to_string(&entry_parts[0]) else {
-                continue;
-            };
-            let Value::Array(kv) = &entry_parts[1] else {
-                continue;
-            };
-            let mut iter = kv.iter();
-            while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                if value_to_string(k).as_deref() == Some("payload") {
-                    if let Some(json_str) = value_to_string(v) {
-                        match serde_json::from_str::<AuditEvent>(&json_str) {
-                            Ok(event) => out.push(StreamAuditMessage {
-                                stream_id: stream_id.clone(),
-                                event,
-                            }),
-                            Err(e) => {
-                                tracing::warn!("Skipping unparseable audit event {stream_id}: {e}");
-                            }
+        parse_stream_entries(entries, &mut out);
+    }
+    out
+}
+
+fn parse_stream_entries(entries: &[Value], out: &mut Vec<StreamAuditMessage>) {
+    for entry in entries {
+        let Value::Array(entry_parts) = entry else {
+            continue;
+        };
+        if entry_parts.len() < 2 {
+            continue;
+        }
+        let Some(stream_id) = value_to_string(&entry_parts[0]) else {
+            continue;
+        };
+        let Value::Array(kv) = &entry_parts[1] else {
+            continue;
+        };
+        let mut iter = kv.iter();
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            if value_to_string(k).as_deref() == Some("payload") {
+                if let Some(json_str) = value_to_string(v) {
+                    match serde_json::from_str::<AuditEvent>(&json_str) {
+                        Ok(event) => out.push(StreamAuditMessage {
+                            stream_id: stream_id.clone(),
+                            event,
+                        }),
+                        Err(e) => {
+                            tracing::warn!("Skipping unparseable audit event {stream_id}: {e}");
                         }
                     }
                 }
             }
         }
     }
-    out
 }
 
 #[cfg(test)]

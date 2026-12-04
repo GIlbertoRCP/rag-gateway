@@ -181,6 +181,8 @@ message GetMetricsResponse {
   uint64 adaptive_rerank_triggered = 16;
   uint64 adaptive_rerank_skipped = 17;
   LatencyPercentiles ttft_latency = 18;
+  uint64 cache_circuit_bypasses = 19;
+  string cache_circuit_state = 20;
 }
 
 message HealthCheckRequest {}

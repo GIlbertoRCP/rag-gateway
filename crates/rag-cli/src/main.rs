@@ -364,6 +364,10 @@ async fn main() -> Result<()> {
                 "Est. Saved by Cache    : {} tokens (${:.6})",
                 m.estimated_tokens_saved, m.estimated_cost_saved_usd
             );
+            println!(
+                "Cache Circuit Breaker  : {} ({} fail-open bypasses)",
+                m.cache_circuit_state, m.cache_circuit_bypasses
+            );
             let adaptive_total = m.adaptive_rerank_triggered + m.adaptive_rerank_skipped;
             if adaptive_total > 0 {
                 let trig_pct = m.adaptive_rerank_triggered as f64 / adaptive_total as f64 * 100.0;
