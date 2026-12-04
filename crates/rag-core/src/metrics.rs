@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -73,6 +74,172 @@ impl MetricsSnapshot {
             cache_circuit_bypasses: self.cache_circuit_bypasses,
             cache_circuit_state: self.cache_circuit_state.clone(),
         }
+    }
+
+    /// Renders this telemetry snapshot in Prometheus Text Exposition Format (0.0.4).
+    pub fn to_prometheus_text(&self) -> String {
+        let mut out = String::with_capacity(2048);
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_requests_total Total RAG query requests processed."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_requests_total counter");
+        let _ = writeln!(out, "rag_gateway_requests_total {}", self.total_requests);
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_cache_hits_total Semantic cache hits served without Postgres or LLM."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_cache_hits_total counter");
+        let _ = writeln!(out, "rag_gateway_cache_hits_total {}", self.cache_hits);
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_cache_misses_total Semantic cache misses requiring retrieval."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_cache_misses_total counter");
+        let _ = writeln!(out, "rag_gateway_cache_misses_total {}", self.cache_misses);
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_cache_hit_rate Fraction of queries served from semantic cache."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_cache_hit_rate gauge");
+        let _ = writeln!(out, "rag_gateway_cache_hit_rate {:.6}", self.cache_hit_rate);
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_rate_limited_total Requests rejected by per-tenant token-bucket limiter."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_rate_limited_total counter");
+        let _ = writeln!(
+            out,
+            "rag_gateway_rate_limited_total {}",
+            self.rate_limited_requests
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_tokens_total Cumulative LLM tokens consumed or saved by cache."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_tokens_total counter");
+        let _ = writeln!(
+            out,
+            "rag_gateway_tokens_total{{type=\"prompt\"}} {}",
+            self.total_prompt_tokens
+        );
+        let _ = writeln!(
+            out,
+            "rag_gateway_tokens_total{{type=\"completion\"}} {}",
+            self.total_completion_tokens
+        );
+        let _ = writeln!(
+            out,
+            "rag_gateway_tokens_total{{type=\"saved\"}} {}",
+            self.estimated_tokens_saved
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_estimated_cost_saved_usd Cumulative estimated LLM spend avoided by semantic cache."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_estimated_cost_saved_usd gauge");
+        let _ = writeln!(
+            out,
+            "rag_gateway_estimated_cost_saved_usd {:.6}",
+            self.estimated_cost_saved_usd
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_adaptive_rerank_total Confidence-gated cross-encoder routing decisions."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_adaptive_rerank_total counter");
+        let _ = writeln!(
+            out,
+            "rag_gateway_adaptive_rerank_total{{decision=\"triggered\"}} {}",
+            self.adaptive_rerank_triggered
+        );
+        let _ = writeln!(
+            out,
+            "rag_gateway_adaptive_rerank_total{{decision=\"skipped\"}} {}",
+            self.adaptive_rerank_skipped
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_cache_circuit_bypasses_total Cache lookups skipped fail-open while circuit breaker is open."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE rag_gateway_cache_circuit_bypasses_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "rag_gateway_cache_circuit_bypasses_total {}",
+            self.cache_circuit_bypasses
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_cache_circuit_state Active state of the Redis semantic cache circuit breaker (1=active)."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_cache_circuit_state gauge");
+        for state in ["closed", "open", "half_open"] {
+            let active = u8::from(self.cache_circuit_state == state);
+            let _ = writeln!(
+                out,
+                "rag_gateway_cache_circuit_state{{state=\"{state}\"}} {active}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_stage_latency_ms HDR-histogram stage latency percentiles in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_stage_latency_ms gauge");
+        let stages = [
+            ("embed", &self.embed_latency),
+            ("cache", &self.cache_latency),
+            ("retrieve", &self.retrieve_latency),
+            ("rerank", &self.rerank_latency),
+            ("generate", &self.generate_latency),
+            ("ttft", &self.ttft_latency),
+            ("total", &self.total_latency),
+        ];
+        for (stage, lat) in &stages {
+            let _ = writeln!(
+                out,
+                "rag_gateway_stage_latency_ms{{stage=\"{stage}\",quantile=\"0.5\"}} {:.3}",
+                lat.p50_ms
+            );
+            let _ = writeln!(
+                out,
+                "rag_gateway_stage_latency_ms{{stage=\"{stage}\",quantile=\"0.95\"}} {:.3}",
+                lat.p95_ms
+            );
+            let _ = writeln!(
+                out,
+                "rag_gateway_stage_latency_ms{{stage=\"{stage}\",quantile=\"0.99\"}} {:.3}",
+                lat.p99_ms
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP rag_gateway_stage_latency_count Sample count recorded per pipeline stage."
+        );
+        let _ = writeln!(out, "# TYPE rag_gateway_stage_latency_count counter");
+        for (stage, lat) in &stages {
+            let _ = writeln!(
+                out,
+                "rag_gateway_stage_latency_count{{stage=\"{stage}\"}} {}",
+                lat.count
+            );
+        }
+
+        out
     }
 }
 
@@ -294,5 +461,12 @@ mod tests {
         assert!((snap.cache_hit_rate - 0.5).abs() < 1e-9);
         assert_eq!(snap.estimated_tokens_saved, 480);
         assert!(snap.total_latency.p95_ms >= 140.0);
+
+        let prom = snap.to_prometheus_text();
+        assert!(prom.contains("rag_gateway_requests_total 2"));
+        assert!(prom.contains("rag_gateway_cache_hits_total 1"));
+        assert!(prom.contains("rag_gateway_tokens_total{type=\"saved\"} 480"));
+        assert!(prom.contains("rag_gateway_cache_circuit_state{state=\"closed\"} 1"));
+        assert!(prom.contains("rag_gateway_stage_latency_ms{stage=\"total\",quantile=\"0.95\"}"));
     }
 }

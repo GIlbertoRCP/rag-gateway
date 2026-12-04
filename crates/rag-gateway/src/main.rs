@@ -25,6 +25,8 @@ use rag_proto::v1::{
 };
 use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
 use rand::Rng;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
@@ -1066,6 +1068,17 @@ async fn main() -> Result<()> {
         llm,
     };
 
+    if !service.cfg.metrics_bind_addr.trim().is_empty() {
+        let metrics_addr: SocketAddr = service.cfg.metrics_bind_addr.parse()?;
+        let metrics_reg = Arc::clone(&service.metrics);
+        let cache_cb = Arc::clone(&service.cache_cb);
+        tokio::spawn(async move {
+            if let Err(e) = serve_prometheus_metrics(metrics_addr, metrics_reg, cache_cb).await {
+                tracing::error!(%metrics_addr, "Prometheus metrics listener failed: {e}");
+            }
+        });
+    }
+
     tracing::info!(%addr, "rag-gateway listening for gRPC traffic");
 
     Server::builder()
@@ -1075,6 +1088,63 @@ async fn main() -> Result<()> {
 
     tracing::info!("rag-gateway shut down cleanly");
     Ok(())
+}
+
+/// Zero-framework HTTP/1.1 Prometheus scrape endpoint (`GET /metrics`, `GET /healthz`).
+async fn serve_prometheus_metrics(
+    addr: SocketAddr,
+    metrics: Arc<MetricsRegistry>,
+    cache_cb: Arc<CircuitBreaker>,
+) -> Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "Prometheus /metrics scrape endpoint listening");
+
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let metrics = Arc::clone(&metrics);
+        let cache_cb = Arc::clone(&cache_cb);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await
+            else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            let req_line = std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+
+            let (status, content_type, body) = match path {
+                "/metrics" => {
+                    let mut snap = metrics.snapshot();
+                    snap.cache_circuit_state = cache_cb.state().as_str().to_string();
+                    (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        snap.to_prometheus_text(),
+                    )
+                }
+                "/healthz" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
+                _ => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "not found\n".to_string(),
+                ),
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+    }
 }
 
 async fn shutdown_signal() {

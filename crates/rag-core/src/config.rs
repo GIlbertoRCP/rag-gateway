@@ -6,6 +6,7 @@ use crate::types::RetrievalMode;
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub bind_addr: String,
+    pub metrics_bind_addr: String,
     pub database_url: String,
     pub redis_url: String,
     pub default_retrieval_mode: RetrievalMode,
@@ -50,6 +51,7 @@ impl GatewayConfig {
     pub fn from_env() -> Self {
         Self {
             bind_addr: env_str("GATEWAY_BIND_ADDR", "0.0.0.0:50051"),
+            metrics_bind_addr: env_str("METRICS_BIND_ADDR", "0.0.0.0:9090"),
             database_url: env_str(
                 "DATABASE_URL",
                 "postgres://rag:rag_password@localhost:5432/rag_gateway",
