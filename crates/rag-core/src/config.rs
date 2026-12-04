@@ -11,6 +11,7 @@ pub struct GatewayConfig {
     pub default_retrieval_mode: RetrievalMode,
     pub semantic_cache_threshold: f64,
     pub semantic_cache_ttl_secs: u64,
+    pub semantic_cache_polarity_guard: bool,
     pub rrf_k: f64,
     pub rrf_bm25_weight: f64,
     pub rrf_dense_weight: f64,
@@ -52,6 +53,7 @@ impl GatewayConfig {
                 .unwrap_or(RetrievalMode::HybridRrf),
             semantic_cache_threshold: env_f64("SEMANTIC_CACHE_THRESHOLD", 0.92),
             semantic_cache_ttl_secs: env_u64("SEMANTIC_CACHE_TTL_SECS", 3600),
+            semantic_cache_polarity_guard: env_bool("SEMANTIC_CACHE_POLARITY_GUARD", true),
             rrf_k: env_f64("RRF_K", 60.0),
             rrf_bm25_weight: env_f64("RRF_BM25_WEIGHT", 0.25),
             rrf_dense_weight: env_f64("RRF_DENSE_WEIGHT", 0.75),
@@ -107,5 +109,17 @@ fn env_usize(key: &str, default: usize) -> usize {
     env::var(key)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env::var(key)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(default)
 }

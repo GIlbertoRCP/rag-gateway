@@ -35,6 +35,10 @@ message QueryRequest {
   bool bypass_cache = 4;
   // Optional client/session tag for rate-limiting and audit logs.
   string client_id = 5;
+  // Optional per-request cosine similarity threshold override in (0, 1]. 0 uses server default.
+  double cache_threshold_override = 6;
+  // When true, checks semantic cache without writing new entries on a miss (useful for threshold sweeps).
+  bool cache_read_only = 7;
 }
 
 message RetrievedChunk {

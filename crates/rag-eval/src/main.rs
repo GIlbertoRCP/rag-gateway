@@ -48,6 +48,14 @@ struct Args {
     /// Optional cap on number of qrel-backed queries to evaluate (0 = all)
     #[arg(long, default_value_t = 0)]
     max_queries: usize,
+
+    /// Optional JSONL file of paraphrase/hard-negative pairs to run a semantic cache threshold sweep
+    #[arg(long)]
+    cache_sweep: Option<PathBuf>,
+
+    /// Label for the cache sweep run (e.g. "vector-only" or "polarity-guard")
+    #[arg(long, default_value = "default")]
+    sweep_label: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +129,19 @@ async fn main() -> Result<()> {
         "Connected to rag-gateway (ml_backend={}, llm_backend={})",
         health.ml_backend, health.llm_backend
     );
+
+    if let Some(sweep_path) = &args.cache_sweep {
+        run_cache_threshold_sweep(
+            &mut client,
+            sweep_path,
+            &args.output,
+            &args.sweep_label,
+            &health.ml_backend,
+            args.top_k,
+        )
+        .await?;
+        return Ok(());
+    }
 
     if args.ingest {
         println!("Ingesting {} documents into rag-gateway...", corpus.len());
@@ -253,6 +274,8 @@ async fn evaluate_mode(
                 top_k,
                 bypass_cache: true,
                 client_id: "rag-eval".to_string(),
+                cache_threshold_override: 0.0,
+                cache_read_only: false,
             })
             .await?
             .into_inner();
@@ -359,6 +382,8 @@ async fn evaluate_semantic_cache(
                 top_k,
                 bypass_cache: false,
                 client_id: "rag-eval-cache".to_string(),
+                cache_threshold_override: 0.0,
+                cache_read_only: false,
             })
             .await?;
         let _ = cold_hist.record((t0.elapsed().as_micros() as u64).clamp(1, 60_000_000));
@@ -375,6 +400,8 @@ async fn evaluate_semantic_cache(
                 top_k,
                 bypass_cache: false,
                 client_id: "rag-eval-cache".to_string(),
+                cache_threshold_override: 0.0,
+                cache_read_only: false,
             })
             .await?
             .into_inner();
@@ -640,4 +667,272 @@ fn load_qrels(path: &Path) -> Result<HashMap<String, HashSet<String>>> {
         }
     }
     Ok(map)
+}
+
+#[derive(Debug, Deserialize)]
+struct CacheEvalPair {
+    id: String,
+    label: String,
+    category: String,
+    base: String,
+    probe: String,
+}
+
+#[derive(Debug, Clone)]
+struct ThresholdPoint {
+    threshold: f64,
+    tp_hits: usize,
+    tp_total: usize,
+    hn_collisions: usize,
+    hn_total: usize,
+    unrel_fp: usize,
+    unrel_total: usize,
+    precision: f64,
+    recall: f64,
+    f1: f64,
+}
+
+#[derive(Debug, Clone)]
+struct CollisionExample {
+    id: String,
+    category: String,
+    similarity: f64,
+    base: String,
+    probe: String,
+}
+
+async fn run_cache_threshold_sweep(
+    client: &mut RagGatewayClient<tonic::transport::Channel>,
+    pairs_path: &Path,
+    output_path: &Path,
+    sweep_label: &str,
+    ml_backend: &str,
+    top_k: u32,
+) -> Result<()> {
+    let f = File::open(pairs_path)
+        .with_context(|| format!("failed to open cache pairs at {}", pairs_path.display()))?;
+    let mut pairs = Vec::new();
+    for line in BufReader::new(f).lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            pairs.push(serde_json::from_str::<CacheEvalPair>(&line)?);
+        }
+    }
+
+    // 1. Seed Redis semantic cache with unique base queries (strict threshold 0.9999 avoids premature hits).
+    let mut seen_bases = HashSet::new();
+    let mut unique_bases = Vec::new();
+    for p in &pairs {
+        if seen_bases.insert(p.base.clone()) {
+            unique_bases.push(p.base.clone());
+        }
+    }
+    println!(
+        "Seeding Redis semantic cache with {} unique base queries (mode=dense, sweep='{sweep_label}')...",
+        unique_bases.len()
+    );
+    for base in &unique_bases {
+        let _ = client
+            .query(QueryRequest {
+                query: base.clone(),
+                retrieval_mode: RetrievalMode::Dense.to_proto() as i32,
+                top_k,
+                bypass_cache: false,
+                client_id: "rag-eval-sweep-seed".to_string(),
+                cache_threshold_override: 0.9999,
+                cache_read_only: false,
+            })
+            .await?;
+    }
+
+    // 2. Sweep cosine similarity thresholds in read-only cache mode.
+    let thresholds = [0.82, 0.85, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98];
+    let mut points = Vec::new();
+    let mut worst_collisions: Vec<CollisionExample> = Vec::new();
+
+    for &tau in &thresholds {
+        let mut tp_hits = 0usize;
+        let mut tp_total = 0usize;
+        let mut hn_collisions = 0usize;
+        let mut hn_total = 0usize;
+        let mut unrel_fp = 0usize;
+        let mut unrel_total = 0usize;
+
+        for p in &pairs {
+            let resp = client
+                .query(QueryRequest {
+                    query: p.probe.clone(),
+                    retrieval_mode: RetrievalMode::Dense.to_proto() as i32,
+                    top_k,
+                    bypass_cache: false,
+                    client_id: "rag-eval-sweep".to_string(),
+                    cache_threshold_override: tau,
+                    cache_read_only: true,
+                })
+                .await?
+                .into_inner();
+
+            match p.label.as_str() {
+                "paraphrase" => {
+                    tp_total += 1;
+                    if resp.cache_hit {
+                        tp_hits += 1;
+                    }
+                }
+                "hard_negative" => {
+                    hn_total += 1;
+                    if resp.cache_hit {
+                        hn_collisions += 1;
+                        if (tau - 0.82).abs() < 1e-6 {
+                            worst_collisions.push(CollisionExample {
+                                id: p.id.clone(),
+                                category: p.category.clone(),
+                                similarity: resp.cache_similarity,
+                                base: p.base.clone(),
+                                probe: p.probe.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    unrel_total += 1;
+                    if resp.cache_hit {
+                        unrel_fp += 1;
+                    }
+                }
+            }
+        }
+
+        let fp = hn_collisions + unrel_fp;
+        let precision = if tp_hits + fp == 0 {
+            1.0
+        } else {
+            tp_hits as f64 / (tp_hits + fp) as f64
+        };
+        let recall = if tp_total == 0 {
+            0.0
+        } else {
+            tp_hits as f64 / tp_total as f64
+        };
+        let f1 = if precision + recall == 0.0 {
+            0.0
+        } else {
+            2.0 * precision * recall / (precision + recall)
+        };
+
+        println!(
+            "  tau={tau:.2} -> TP_Hit={:.1}% ({tp_hits}/{tp_total}) | HardNeg_Collision={:.1}% ({hn_collisions}/{hn_total}) | Unrel_FP={unrel_fp}/{unrel_total} | Precision={:.3} | F1={:.3}",
+            recall * 100.0,
+            hn_collisions as f64 / hn_total.max(1) as f64 * 100.0,
+            precision,
+            f1
+        );
+
+        points.push(ThresholdPoint {
+            threshold: tau,
+            tp_hits,
+            tp_total,
+            hn_collisions,
+            hn_total,
+            unrel_fp,
+            unrel_total,
+            precision,
+            recall,
+            f1,
+        });
+    }
+
+    worst_collisions.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut md = String::new();
+    let now = Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+    let _ = writeln!(
+        md,
+        "# `rag-gateway` Semantic Cache Threshold Sweep ({sweep_label})\n"
+    );
+    let _ = writeln!(md, "- **Generated:** {now}");
+    let _ = writeln!(md, "- **ML Backend:** `{ml_backend}`");
+    let _ = writeln!(
+        md,
+        "- **Pairs Evaluated:** `{}` ({} total: paraphrases, hard-negative biomedical antonyms/negations/gene-swaps, unrelated)\n",
+        pairs_path.display(),
+        pairs.len()
+    );
+
+    let _ = writeln!(
+        md,
+        "## 1. Threshold Pareto Frontier (Hit Rate vs. False-Positive Collisions)\n"
+    );
+    let _ = writeln!(
+        md,
+        "| Threshold | Paraphrase Hit Rate (TP) | Hard-Neg Collision Rate (FP) | Unrelated FP | Cache Precision | F1 |"
+    );
+    let _ = writeln!(
+        md,
+        "|----------:|-------------------------:|-----------------------------:|-------------:|----------------:|---:|"
+    );
+    for pt in &points {
+        let tp_pct = pt.recall * 100.0;
+        let hn_pct = pt.hn_collisions as f64 / pt.hn_total.max(1) as f64 * 100.0;
+        let _ = writeln!(
+            md,
+            "| `{:.2}` | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {}/{} | {:.3} | {:.3} |",
+            pt.threshold,
+            tp_pct,
+            pt.tp_hits,
+            pt.tp_total,
+            hn_pct,
+            pt.hn_collisions,
+            pt.hn_total,
+            pt.unrel_fp,
+            pt.unrel_total,
+            pt.precision,
+            pt.f1
+        );
+    }
+
+    let _ = writeln!(
+        md,
+        "\n## 2. Hard-Negative Collisions Observed at `tau = 0.82`\n"
+    );
+    if worst_collisions.is_empty() {
+        let _ = writeln!(
+            md,
+            "Zero hard-negative false-positive collisions occurred even at `tau = 0.82`!"
+        );
+    } else {
+        let _ = writeln!(
+            md,
+            "| ID | Failure Type | Cosine Sim | Cached Query | Colliding Hard-Negative Probe |"
+        );
+        let _ = writeln!(
+            md,
+            "|----|--------------|-----------:|--------------|-------------------------------|"
+        );
+        for c in worst_collisions.iter().take(15) {
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | {:.4} | {} | {} |",
+                c.id,
+                c.category,
+                c.similarity,
+                c.base.replace('|', "/"),
+                c.probe.replace('|', "/")
+            );
+        }
+    }
+
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(output_path, &md)?;
+    println!(
+        "Wrote semantic cache sweep report to {}",
+        output_path.display()
+    );
+    Ok(())
 }

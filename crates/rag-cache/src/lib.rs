@@ -109,11 +109,12 @@ impl RedisBackend {
     }
 
     /// Searches Redis Stack HNSW index for the nearest cached query in the same retrieval mode.
-    /// Returns a hit if cosine similarity >= `similarity_threshold`.
+    /// Returns a hit if cosine similarity >= `threshold_override.unwrap_or(self.similarity_threshold)`.
     pub async fn lookup_semantic_cache(
         &self,
         embedding: &[f32],
         mode: RetrievalMode,
+        threshold_override: Option<f64>,
     ) -> RagResult<Option<SemanticCacheHit>> {
         let mut conn = self.conn.clone();
         let vec_bytes = f32_slice_to_le_bytes(embedding);
@@ -152,8 +153,11 @@ impl RedisBackend {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(2.0);
         let similarity = (1.0 - dist).clamp(-1.0, 1.0);
+        let effective_threshold = threshold_override
+            .filter(|t| *t > 0.0 && *t <= 1.0)
+            .unwrap_or(self.similarity_threshold);
 
-        if similarity < self.similarity_threshold {
+        if similarity < effective_threshold {
             return Ok(None);
         }
 

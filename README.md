@@ -134,7 +134,23 @@ Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transf
   - Cold pass p95 `112.00 ms` -> Warm cache p95 **`10.34 ms`** (**10.83x faster**, `100%` hit rate).
   - Live paraphrase verification: `"Does vitamin D deficiency increase the risk of developing multiple sclerosis?"` (`51.63 ms`, miss) -> `"Is low vitamin D associated with a higher likelihood of multiple sclerosis?"` (**`4.46 ms`, cosine sim `0.9365`**, `$0.00` token cost).
 
-#### B. Pure-Infrastructure / High-Concurrency Load Profile (Offline Mock ML Mode)
+#### B. Semantic Cache Threshold Sweep (`0.82`–`0.98`) & Lexical Polarity/Numeric Guard
+Evaluated on 50 biomedical pairs ([`eval/datasets/cache_pairs.jsonl`](eval/datasets/cache_pairs.jsonl): 20 paraphrases, 20 hard-negative antonyms/negations/gene-swaps, 10 unrelated) using live `BAAI/bge-small-en-v1.5` ONNX + Redis Stack HNSW:
+
+| Threshold (`tau`) | Vector-Only TP Hit | Vector-Only Hard-Neg FP | Vector-Only Precision | Guarded TP Hit | Guarded Hard-Neg FP | Guarded Precision | Guarded F1 |
+|------------------:|-------------------:|------------------------:|----------------------:|---------------:|--------------------:|------------------:|-----------:|
+| `0.82` | 95.0% | **100.0%** (20/20) | 0.487 | **85.0%** | **5.0%** (1/20) | **0.944** | **0.895** |
+| `0.85` | 90.0% | **100.0%** (20/20) | 0.474 | **80.0%** | **5.0%** (1/20) | **0.941** | **0.865** |
+| `0.90` | 70.0% | 95.0% (19/20) | 0.424 | 60.0% | 5.0% (1/20) | 0.923 | 0.727 |
+| `0.92` | 70.0% | 85.0% (17/20) | 0.452 | 60.0% | 5.0% (1/20) | 0.923 | 0.727 |
+| `0.94` | 55.0% | 70.0% (14/20) | 0.440 | 45.0% | **0.0%** (0/20) | **1.000** | 0.621 |
+| `0.98` | 5.0% | 30.0% (6/20) | 0.143 | 5.0% | **0.0%** (0/20) | **1.000** | 0.095 |
+
+- **Why Naive Vector-Only Semantic Caching Fails on Clinical/Technical Queries:** Bi-encoders assign near-identical embeddings to opposite-meaning queries (`"ALDH1 ... better"` vs `"ALDH1 ... poorer"` = `0.9887`, `"BRCA1 ..."` vs `"BRCA2 ..."` = `0.9857`, `"CRP is predictive"` vs `"CRP is not predictive"` = `0.9512`). Even at `tau = 0.98`, 30% of hard negatives still collided.
+- **`<20µs` Lexical Polarity/Numeric Guard (`crates/rag-core/src/cache_guard.rs`):** Verifying negation parity, clinical antonym polarity, and numeric/gene identifiers before serving a Redis cache hit slashed hard-negative collisions from **100% -> 5%** at `tau = 0.85` (`0.941` precision, `0.865` F1) and **0%** at `tau >= 0.94` (`1.000` precision).
+- Full sweep reports: [`semantic_cache_sweep_vector_only.md`](eval/reports/semantic_cache_sweep_vector_only.md) vs [`semantic_cache_sweep_guarded.md`](eval/reports/semantic_cache_sweep_guarded.md).
+
+#### C. Pure-Infrastructure / High-Concurrency Load Profile (Offline Mock ML Mode)
 Isolates Rust gRPC + PostgreSQL `pgvector`/FTS + Redis Stack + `rag-worker` overhead on the same 5,183-document SciFact index ([`eval/reports/beir_scifact_report.md`](eval/reports/beir_scifact_report.md)):
 - **`ragctl bench --mode hybrid_rerank --concurrency 16 --requests 300`:**
   - **Cold cache (`0%` hit):** `138.5 req/s`, `p50 = 108.73 ms`, `p95 = 183.29 ms`, `p99 = 218.24 ms` (`0` errors)

@@ -1,3 +1,4 @@
+pub mod cache_guard;
 pub mod chunker;
 pub mod citation;
 pub mod config;

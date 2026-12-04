@@ -210,6 +210,8 @@ async fn main() -> Result<()> {
                 top_k,
                 bypass_cache,
                 client_id,
+                cache_threshold_override: 0.0,
+                cache_read_only: false,
             });
             if header_mode {
                 req.metadata_mut().insert(
@@ -426,6 +428,8 @@ async fn run_load_bench(
                         top_k: 5,
                         bypass_cache,
                         client_id: format!("bench-worker-{worker_id}"),
+                        cache_threshold_override: 0.0,
+                        cache_read_only: false,
                     })
                     .await;
 
