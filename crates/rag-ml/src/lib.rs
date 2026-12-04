@@ -1,5 +1,6 @@
 pub mod embedder;
 pub mod llm;
+pub mod pool;
 pub mod reranker;
 
 use std::sync::Arc;
@@ -27,7 +28,9 @@ pub fn build_embedder(cfg: &GatewayConfig) -> RagResult<Arc<dyn Embedder>> {
             cfg.embedding_model.clone(),
         )?)),
         #[cfg(feature = "onnx")]
-        "onnx" | "fastembed" => Ok(Arc::new(OnnxFastEmbedder::new()?)),
+        "onnx" | "fastembed" => Ok(Arc::new(OnnxFastEmbedder::new(
+            cfg.onnx_embedder_pool_size,
+        )?)),
         #[cfg(not(feature = "onnx"))]
         "onnx" | "fastembed" => Err(rag_core::RagError::Config(
             "RAG_EMBEDDER_BACKEND=onnx requires compiling with `--features onnx`".to_string(),
@@ -44,6 +47,7 @@ pub fn build_reranker(cfg: &GatewayConfig) -> RagResult<Arc<dyn Reranker>> {
         #[cfg(feature = "onnx")]
         "onnx" | "fastembed" => Ok(Arc::new(OnnxCrossEncoderReranker::new(
             &cfg.reranker_model,
+            cfg.onnx_reranker_pool_size,
         )?)),
         #[cfg(not(feature = "onnx"))]
         "onnx" | "fastembed" => Err(rag_core::RagError::Config(

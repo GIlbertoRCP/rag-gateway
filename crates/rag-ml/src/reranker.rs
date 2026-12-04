@@ -14,7 +14,7 @@ pub trait Reranker: Send + Sync {
         top_k: usize,
     ) -> RagResult<Vec<RetrievedChunk>>;
 
-    fn backend_name(&self) -> &'static str;
+    fn backend_name(&self) -> String;
 }
 
 /// Deterministic cross-encoder-style fine-grained interaction reranker.
@@ -119,21 +119,21 @@ impl Reranker for LexicalCrossEncoderReranker {
         Ok(candidates)
     }
 
-    fn backend_name(&self) -> &'static str {
-        "lexical-cross-encoder"
+    fn backend_name(&self) -> String {
+        "lexical-cross-encoder".to_string()
     }
 }
 
 #[cfg(feature = "onnx")]
 pub struct OnnxCrossEncoderReranker {
-    model: std::sync::Arc<std::sync::Mutex<fastembed::TextRerank>>,
-    label: &'static str,
+    pool: std::sync::Arc<crate::pool::SessionPool<fastembed::TextRerank>>,
+    label: String,
 }
 
 #[cfg(feature = "onnx")]
 impl OnnxCrossEncoderReranker {
-    pub fn new(model_name: &str) -> RagResult<Self> {
-        let (rerank_model, label) = match model_name.trim().to_ascii_lowercase().as_str() {
+    pub fn new(model_name: &str, pool_size: usize) -> RagResult<Self> {
+        let (rerank_model, base_label) = match model_name.trim().to_ascii_lowercase().as_str() {
             "bge-base" | "bge" | "bge-reranker-base" => (
                 fastembed::RerankerModel::BGERerankerBase,
                 "onnx-bge-reranker-base",
@@ -143,14 +143,19 @@ impl OnnxCrossEncoderReranker {
                 "onnx-jina-reranker-v1-turbo-en",
             ),
         };
-        let opts =
-            fastembed::RerankInitOptions::new(rerank_model).with_show_download_progress(false);
-        let model = fastembed::TextRerank::try_new(opts).map_err(|e| {
-            rag_core::RagError::Ml(format!("failed to load ONNX cross-encoder reranker: {e}"))
-        })?;
+        let count = pool_size.clamp(1, 16);
+        let mut sessions = Vec::with_capacity(count);
+        for _ in 0..count {
+            let opts = fastembed::RerankInitOptions::new(rerank_model.clone())
+                .with_show_download_progress(false);
+            let model = fastembed::TextRerank::try_new(opts).map_err(|e| {
+                rag_core::RagError::Ml(format!("failed to load ONNX cross-encoder reranker: {e}"))
+            })?;
+            sessions.push(model);
+        }
         Ok(Self {
-            model: std::sync::Arc::new(std::sync::Mutex::new(model)),
-            label,
+            pool: std::sync::Arc::new(crate::pool::SessionPool::new(sessions)),
+            label: format!("{base_label}(pool={count})"),
         })
     }
 }
@@ -167,13 +172,13 @@ impl Reranker for OnnxCrossEncoderReranker {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let model = std::sync::Arc::clone(&self.model);
+        let session = self.pool.acquire().await;
         let query_owned = query.to_string();
         let docs: Vec<String> = candidates.iter().map(|c| c.content.clone()).collect();
 
         let scored = tokio::task::spawn_blocking(move || {
-            let guard = model.lock().expect("onnx reranker lock poisoned");
-            guard
+            session
+                .get()
                 .rerank(query_owned, docs, false, None)
                 .map_err(|e| rag_core::RagError::Ml(format!("ONNX rerank inference error: {e}")))
         })
@@ -192,7 +197,7 @@ impl Reranker for OnnxCrossEncoderReranker {
         Ok(reranked)
     }
 
-    fn backend_name(&self) -> &'static str {
-        self.label
+    fn backend_name(&self) -> String {
+        self.label.clone()
     }
 }

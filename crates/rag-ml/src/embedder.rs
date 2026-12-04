@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub trait Embedder: Send + Sync {
     async fn embed_query(&self, text: &str) -> RagResult<Vec<f32>>;
     async fn embed_batch(&self, texts: &[String]) -> RagResult<Vec<Vec<f32>>>;
-    fn backend_name(&self) -> &'static str;
+    fn backend_name(&self) -> String;
 }
 
 /// Deterministic, zero-dependency semantic-preserving 384-dim embedder.
@@ -63,8 +63,8 @@ impl Embedder for MockSemanticEmbedder {
         Ok(texts.iter().map(|t| self.embed_sync(t)).collect())
     }
 
-    fn backend_name(&self) -> &'static str {
-        "mock-hash-384"
+    fn backend_name(&self) -> String {
+        "mock-hash-384".to_string()
     }
 }
 
@@ -155,25 +155,32 @@ impl Embedder for OpenAiCompatEmbedder {
             .collect())
     }
 
-    fn backend_name(&self) -> &'static str {
-        "openai-compat-embeddings"
+    fn backend_name(&self) -> String {
+        "openai-compat-embeddings".to_string()
     }
 }
 
 #[cfg(feature = "onnx")]
 pub struct OnnxFastEmbedder {
-    model: std::sync::Arc<std::sync::Mutex<fastembed::TextEmbedding>>,
+    pool: std::sync::Arc<crate::pool::SessionPool<fastembed::TextEmbedding>>,
+    label: String,
 }
 
 #[cfg(feature = "onnx")]
 impl OnnxFastEmbedder {
-    pub fn new() -> RagResult<Self> {
-        let opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-            .with_show_download_progress(false);
-        let model = fastembed::TextEmbedding::try_new(opts)
-            .map_err(|e| RagError::Ml(format!("failed to load ONNX BGE-small model: {e}")))?;
+    pub fn new(pool_size: usize) -> RagResult<Self> {
+        let count = pool_size.clamp(1, 16);
+        let mut sessions = Vec::with_capacity(count);
+        for _ in 0..count {
+            let opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+                .with_show_download_progress(false);
+            let model = fastembed::TextEmbedding::try_new(opts)
+                .map_err(|e| RagError::Ml(format!("failed to load ONNX BGE-small model: {e}")))?;
+            sessions.push(model);
+        }
         Ok(Self {
-            model: std::sync::Arc::new(std::sync::Mutex::new(model)),
+            pool: std::sync::Arc::new(crate::pool::SessionPool::new(sessions)),
+            label: format!("onnx-bge-small-en-v1.5(pool={count})"),
         })
     }
 }
@@ -188,11 +195,11 @@ impl Embedder for OnnxFastEmbedder {
     }
 
     async fn embed_batch(&self, texts: &[String]) -> RagResult<Vec<Vec<f32>>> {
-        let model = std::sync::Arc::clone(&self.model);
+        let session = self.pool.acquire().await;
         let owned = texts.to_vec();
         tokio::task::spawn_blocking(move || {
-            let guard = model.lock().expect("onnx embedder lock poisoned");
-            guard
+            session
+                .get()
                 .embed(owned, None)
                 .map_err(|e| RagError::Ml(format!("ONNX embed inference error: {e}")))
         })
@@ -200,8 +207,8 @@ impl Embedder for OnnxFastEmbedder {
         .map_err(|e| RagError::Ml(format!("ONNX worker join error: {e}")))?
     }
 
-    fn backend_name(&self) -> &'static str {
-        "onnx-bge-small-en-v1.5"
+    fn backend_name(&self) -> String {
+        self.label.clone()
     }
 }
 

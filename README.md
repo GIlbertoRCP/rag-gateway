@@ -141,18 +141,20 @@ Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transf
   - Cold pass p95 `112.00 ms` -> Warm cache p95 **`10.34 ms`** (**10.83x faster**, `100%` hit rate).
   - Live paraphrase verification: `"Does vitamin D deficiency increase the risk of developing multiple sclerosis?"` (`51.63 ms`, miss) -> `"Is low vitamin D associated with a higher likelihood of multiple sclerosis?"` (**`4.46 ms`, cosine sim `0.9365`**, `$0.00` token cost).
 
-**Zero-Shot Cross-Domain Generalization — BEIR NFCorpus (3,633 Docs, 323 Queries, Unchanged Parameters)** ([`beir_nfcorpus_adaptive_report.md`](eval/reports/beir_nfcorpus_adaptive_report.md)):
-*(Note: NFCorpus averages ~38 relevant documents per query, capping theoretical Recall@5 near ~0.15; MRR@10 measures top-rank precision.)*
+**Zero-Shot Cross-Domain Generalization — BEIR NFCorpus (3,633 Docs, 323 Queries, Graded `nDCG@10`, Unchanged Parameters)** ([`beir_nfcorpus_ndcg10_report.md`](eval/reports/beir_nfcorpus_ndcg10_report.md)):
 
-| Mode | NFCorpus Recall@5 | NFCorpus MRR@10 | Rerank % | p50 (ms) | p95 (ms) | Avg Rerank (ms) |
-|------|------------------:|----------------:|---------:|---------:|---------:|----------------:|
-| `bm25` | 0.080 | 0.363 | 0.0% | **9.10** | **31.17** | 0.00 |
-| `dense` (`bge-small-en-v1.5`) | 0.109 | 0.534 | 0.0% | 38.88 | 43.97 | 0.00 |
-| `hybrid_rrf` (weighted `0.25/0.75`) | 0.117 | 0.525 | 0.0% | 31.04 | 44.32 | 0.00 |
-| `hybrid_rerank` (always-on `jina-turbo`) | 0.124 | 0.561 | 100.0% | 275.71 | 402.18 | 240.52 |
-| **`hybrid_adaptive` (confidence-gated)** | **0.125** | **0.563** | **88.9%** | 254.46 | **332.80** | **200.52** |
+| Mode | **nDCG@10** | **P@5** | Recall@5 | MRR@10 | Rerank % | p50 (ms) | p95 (ms) |
+|------|------------:|--------:|---------:|-------:|---------:|---------:|---------:|
+| `bm25` | 0.213 | 0.213 | 0.086 | 0.373 | 0.0% | **8.62** | **30.05** |
+| `dense` (`bge-small-en-v1.5`) | 0.313 | 0.324 | 0.126 | 0.545 | 0.0% | 38.81 | 43.49 |
+| `hybrid_rrf` (weighted `0.25/0.75`) | 0.314 | 0.323 | 0.128 | 0.533 | 0.0% | 29.10 | 44.38 |
+| `hybrid_rerank` (always-on `jina-turbo`) | 0.331 | 0.332 | 0.135 | 0.566 | 100.0% | 348.67 | 466.18 |
+| **`hybrid_adaptive` (confidence-gated)** | **0.334** | **0.334** | **0.137** | **0.568** | **89.8%** | 341.50 | 452.86 |
 
-- **Zero-Shot Transfer Confirmed:** Without retuning a single weight or threshold, weighted SQL RRF (`0.25/0.75`) beat `dense` by **+7.3% relative Recall@5** (`0.117` vs `0.109`) at identical p95 latency (`44.32 ms` vs `43.97 ms`), and `hybrid_adaptive` automatically adapted to NFCorpus's broader multi-doc ambiguity (escalating to reranking on `88.9%` of queries vs `53.0%` on SciFact) to achieve **#1 Recall@5 (`0.125`) and #1 MRR@10 (`0.563`) on both BEIR domains** while shaving `-69.4 ms` off always-on rerank p95 latency.
+- **Zero-Shot Transfer Confirmed:** Without retuning a single weight or threshold, `hybrid_adaptive` won **#1 across every retrieval metric on both BEIR domains** (`SciFact`: `0.766` R@5 / `0.699` MRR@10; `NFCorpus`: `0.334` nDCG@10 / `0.334` P@5 / `0.568` MRR@10), automatically adapting its rerank rate from `53.0%` (sharp single-claim SciFact) to `89.8%` (broad multi-doc NFCorpus).
+
+**ONNX Runtime Session Pooling vs. CPU Thread Oversubscription Study (`hybrid_rerank`, `concurrency=8`, 16 CPU cores):**
+- Adding an async semaphore-backed `SessionPool<T>` (`crates/rag-ml/src/pool.rs`) and benchmarking `pool=1` vs `pool=2` vs `pool=4` empirically revealed classic ONNX Runtime intra-op thread oversubscription: because `fastembed` spawns full-width `num_cpus` (`16`) threads per session, `pool=2` (`2.3 req/s`, `3.99s` p95) and `pool=4` (`2.2 req/s`, `4.55s` p95) suffered **-26% to -29% retrograde scaling** vs. `pool=1` (`3.1 req/s`, `2.84s` p95). Accordingly, single-node CPU defaults stay at `pool=1` while `ONNX_*_POOL_SIZE` remains configurable for multi-GPU/bounded-thread deployments.
 
 #### B. Semantic Cache Threshold Sweep (`0.82`–`0.98`) & Lexical Polarity/Numeric Guard
 Evaluated on 50 biomedical pairs ([`eval/datasets/cache_pairs.jsonl`](eval/datasets/cache_pairs.jsonl): 20 paraphrases, 20 hard-negative antonyms/negations/gene-swaps, 10 unrelated) using live `BAAI/bge-small-en-v1.5` ONNX + Redis Stack HNSW:

@@ -79,7 +79,9 @@ struct ModeSummary {
     mode: RetrievalMode,
     queries_evaluated: usize,
     recall_at_5: f64,
+    precision_at_5: f64,
     mrr_at_10: f64,
+    ndcg_at_10: f64,
     faithfulness: f64,
     grounding: f64,
     p50_ms: f64,
@@ -202,14 +204,15 @@ async fn main() -> Result<()> {
         )
         .await?;
         println!(
-            "  -> Recall@5={:.3} | MRR@10={:.3} | Faithfulness={:.3} | Rerank%={:.1}% | p50={:.2}ms | p95={:.2}ms | Cost/1k=${:.4}",
+            "  -> nDCG@10={:.3} | P@5={:.3} | Recall@5={:.3} | MRR@10={:.3} | Faithfulness={:.3} | Rerank%={:.1}% | p50={:.2}ms | p95={:.2}ms",
+            summary.ndcg_at_10,
+            summary.precision_at_5,
             summary.recall_at_5,
             summary.mrr_at_10,
             summary.faithfulness,
             summary.rerank_trigger_rate * 100.0,
             summary.p50_ms,
-            summary.p95_ms,
-            summary.cost_per_1k_usd
+            summary.p95_ms
         );
         summaries.push(summary);
     }
@@ -243,12 +246,14 @@ async fn evaluate_mode(
     auditor: &dyn rag_ml::LlmGenerator,
     mode: RetrievalMode,
     queries: &[BeirQuery],
-    qrels: &HashMap<String, HashSet<String>>,
+    qrels: &HashMap<String, HashMap<String, f64>>,
     top_k: u32,
 ) -> Result<ModeSummary> {
     let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
     let mut recall_sum = 0.0_f64;
+    let mut precision_sum = 0.0_f64;
     let mut mrr_sum = 0.0_f64;
+    let mut ndcg_sum = 0.0_f64;
     let mut faith_sum = 0.0_f64;
     let mut ground_sum = 0.0_f64;
     let mut retrieve_ms_sum = 0.0_f64;
@@ -294,19 +299,21 @@ async fn evaluate_mode(
         let top5_hits = ranked_docs
             .iter()
             .take(5)
-            .filter(|d| relevant_docs.contains(*d))
+            .filter(|d| relevant_docs.contains_key(*d))
             .count();
         let q_recall = top5_hits as f64 / relevant_docs.len() as f64;
         recall_sum += q_recall;
+        precision_sum += top5_hits as f64 / 5.0;
         per_query_recall.insert(q.id.clone(), q_recall);
 
         let rr = ranked_docs
             .iter()
             .take(10)
-            .position(|d| relevant_docs.contains(d))
+            .position(|d| relevant_docs.contains_key(d))
             .map(|idx| 1.0 / (idx + 1) as f64)
             .unwrap_or(0.0);
         mrr_sum += rr;
+        ndcg_sum += ndcg_at_k(&ranked_docs, relevant_docs, 10);
 
         let chunks: Vec<RetrievedChunk> = resp
             .retrieved_chunks
@@ -350,7 +357,9 @@ async fn evaluate_mode(
         mode,
         queries_evaluated: evaluated,
         recall_at_5: recall_sum / n,
+        precision_at_5: precision_sum / n,
         mrr_at_10: mrr_sum / n,
+        ndcg_at_10: ndcg_sum / n,
         faithfulness: faith_sum / n,
         grounding: ground_sum / n,
         p50_ms: hist.value_at_quantile(0.50) as f64 / 1000.0,
@@ -465,19 +474,21 @@ fn render_markdown_report(
     let _ = writeln!(md, "## 1. Retrieval Strategy Comparison\n");
     let _ = writeln!(
         md,
-        "| Mode | Queries | Recall@5 | MRR@10 | Faithfulness | Grounding | Rerank % | p50 (ms) | p95 (ms) | Avg Rerank (ms) | Est. Cost / 1k |"
+        "| Mode | Queries | nDCG@10 | P@5 | Recall@5 | MRR@10 | Faithfulness | Grounding | Rerank % | p50 (ms) | p95 (ms) | Est. Cost / 1k |"
     );
     let _ = writeln!(
         md,
-        "|------|--------:|---------:|-------:|-------------:|----------:|---------:|---------:|---------:|----------------:|---------------:|"
+        "|------|--------:|--------:|----:|---------:|-------:|-------------:|----------:|---------:|---------:|---------:|---------------:|"
     );
 
     for s in summaries {
         let _ = writeln!(
             md,
-            "| `{}` | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.1}% | {:.2} | {:.2} | {:.2} | ${:.4} |",
+            "| `{}` | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.1}% | {:.2} | {:.2} | ${:.4} |",
             s.mode,
             s.queries_evaluated,
+            s.ndcg_at_10,
+            s.precision_at_5,
             s.recall_at_5,
             s.mrr_at_10,
             s.faithfulness,
@@ -485,7 +496,6 @@ fn render_markdown_report(
             s.rerank_trigger_rate * 100.0,
             s.p50_ms,
             s.p95_ms,
-            s.mean_rerank_ms,
             s.cost_per_1k_usd
         );
     }
@@ -648,9 +658,40 @@ fn load_queries(path: &Path) -> Result<Vec<BeirQuery>> {
     Ok(out)
 }
 
-fn load_qrels(path: &Path) -> Result<HashMap<String, HashSet<String>>> {
+fn ndcg_at_k(ranked_docs: &[String], qrels: &HashMap<String, f64>, k: usize) -> f64 {
+    let dcg: f64 = ranked_docs
+        .iter()
+        .take(k)
+        .enumerate()
+        .map(|(idx, doc_id)| {
+            let rel = qrels.get(doc_id).copied().unwrap_or(0.0);
+            if rel > 0.0 {
+                (2.0_f64.powf(rel) - 1.0) / ((idx + 2) as f64).log2()
+            } else {
+                0.0
+            }
+        })
+        .sum();
+
+    let mut ideal_rels: Vec<f64> = qrels.values().copied().filter(|r| *r > 0.0).collect();
+    ideal_rels.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let idcg: f64 = ideal_rels
+        .into_iter()
+        .take(k)
+        .enumerate()
+        .map(|(idx, rel)| (2.0_f64.powf(rel) - 1.0) / ((idx + 2) as f64).log2())
+        .sum();
+
+    if idcg == 0.0 {
+        0.0
+    } else {
+        (dcg / idcg).clamp(0.0, 1.0)
+    }
+}
+
+fn load_qrels(path: &Path) -> Result<HashMap<String, HashMap<String, f64>>> {
     let f = File::open(path).with_context(|| format!("missing qrels at {}", path.display()))?;
-    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut map: HashMap<String, HashMap<String, f64>> = HashMap::new();
     for (idx, line) in BufReader::new(f).lines().enumerate() {
         let line = line?;
         if idx == 0 && line.to_ascii_lowercase().starts_with("query") {
@@ -662,11 +703,36 @@ fn load_qrels(path: &Path) -> Result<HashMap<String, HashSet<String>>> {
             if score > 0.0 {
                 map.entry(parts[0].trim().to_string())
                     .or_default()
-                    .insert(parts[1].trim().to_string());
+                    .insert(parts[1].trim().to_string(), score);
             }
         }
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ndcg_at_10_graded_relevance() {
+        let mut qrels = HashMap::new();
+        qrels.insert("d1".to_string(), 2.0);
+        qrels.insert("d2".to_string(), 1.0);
+
+        let ideal = vec!["d1".to_string(), "d2".to_string()];
+        assert!((ndcg_at_k(&ideal, &qrels, 10) - 1.0).abs() < 1e-9);
+
+        let inverted = vec!["d2".to_string(), "d1".to_string()];
+        let score = ndcg_at_k(&inverted, &qrels, 10);
+        assert!(
+            score > 0.7 && score < 0.9,
+            "unexpected inverted ndcg: {score}"
+        );
+
+        let miss = vec!["d99".to_string()];
+        assert_eq!(ndcg_at_k(&miss, &qrels, 10), 0.0);
+    }
 }
 
 #[derive(Debug, Deserialize)]
