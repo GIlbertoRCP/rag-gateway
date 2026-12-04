@@ -6,6 +6,44 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const EMBEDDING_DIM: usize = 384;
+pub const DEFAULT_TENANT_ID: &str = "default";
+
+fn default_tenant_id() -> String {
+    DEFAULT_TENANT_ID.to_string()
+}
+
+/// Normalizes and validates a `tenant_id` for PostgreSQL and RediSearch TAG safety.
+/// Empty strings default to `"default"`. Only ASCII alphanumeric, `_`, and `-` (1..=64 chars) are allowed.
+pub fn normalize_tenant_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_TENANT_ID.to_string());
+    }
+    if trimmed.len() > 64 {
+        return Err("tenant_id must be at most 64 characters".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "tenant_id must contain only ASCII alphanumeric characters, '_' or '-'".to_string(),
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Escapes RediSearch TAG punctuation (such as `-`) for safe `{...}` filter interpolation.
+pub fn escape_redis_tag(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len() + 4);
+    for c in tag.chars() {
+        if c == '-' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,6 +254,8 @@ pub struct CachedAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub request_id: Uuid,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
     pub query: String,
     pub retrieval_mode: RetrievalMode,
     pub answer: String,
@@ -228,6 +268,8 @@ pub struct AuditEvent {
 pub struct AuditResultRecord {
     pub audit_id: Uuid,
     pub request_id: Uuid,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
     pub retrieval_mode: RetrievalMode,
     pub faithfulness_score: f64,
     pub citation_coverage_score: f64,
@@ -330,6 +372,18 @@ mod tests {
         assert!((both - 2.0 / 61.0).abs() < 1e-12);
         assert!((single - 1.0 / 61.0).abs() < 1e-12);
         assert!(both > single);
+    }
+
+    #[test]
+    fn test_normalize_tenant_id_and_redis_tag_escape() {
+        assert_eq!(normalize_tenant_id("").unwrap(), "default");
+        assert_eq!(
+            normalize_tenant_id("  Acme-Corp_1 ").unwrap(),
+            "acme-corp_1"
+        );
+        assert_eq!(escape_redis_tag("acme-corp_1"), "acme\\-corp_1");
+        assert!(normalize_tenant_id("acme} | @mode:{bm25").is_err());
+        assert!(normalize_tenant_id(&"a".repeat(65)).is_err());
     }
 
     #[test]

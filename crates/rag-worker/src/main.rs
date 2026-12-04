@@ -133,6 +133,7 @@ async fn process_message(
             let rec = AuditResultRecord {
                 audit_id: Uuid::new_v4(),
                 request_id: req_id,
+                tenant_id: msg.event.tenant_id.clone(),
                 retrieval_mode: msg.event.retrieval_mode,
                 faithfulness_score: eval.faithfulness_score,
                 citation_coverage_score: eval.citation_coverage_score,

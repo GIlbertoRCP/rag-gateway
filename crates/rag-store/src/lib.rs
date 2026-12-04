@@ -9,6 +9,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+const MULTI_TENANCY_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0002_multi_tenancy.sql");
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -27,6 +29,7 @@ pub struct HybridRrfParams {
 #[derive(Debug, Clone)]
 pub struct QueryLogInsert {
     pub request_id: Uuid,
+    pub tenant_id: String,
     pub client_id: String,
     pub query_text: String,
     pub retrieval_mode: RetrievalMode,
@@ -45,6 +48,16 @@ impl PgStore {
     pub async fn connect(database_url: &str, max_connections: u32) -> RagResult<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    // Enable pgvector 0.8+ iterative HNSW scan when available so filtered
+                    // multi-tenant KNN queries never under-return for small tenants.
+                    let _ = sqlx::query("SET hnsw.iterative_scan = relaxed_order")
+                        .execute(conn)
+                        .await;
+                    Ok(())
+                })
+            })
             .connect(database_url)
             .await
             .map_err(|e| RagError::Database(format!("failed to connect to PostgreSQL: {e}")))?;
@@ -55,7 +68,13 @@ impl PgStore {
         sqlx::raw_sql(INIT_MIGRATION_SQL)
             .execute(&self.pool)
             .await
-            .map_err(|e| RagError::Database(format!("failed to run schema migration: {e}")))?;
+            .map_err(|e| RagError::Database(format!("failed to run init schema migration: {e}")))?;
+        sqlx::raw_sql(MULTI_TENANCY_MIGRATION_SQL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                RagError::Database(format!("failed to run multi-tenancy migration: {e}"))
+            })?;
         Ok(())
     }
 
@@ -63,9 +82,10 @@ impl PgStore {
         sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
     }
 
-    /// Upsert a document and replace its chunks atomically in a single transaction.
+    /// Upsert a document and replace its chunks atomically in a single transaction, scoped to `tenant_id`.
     pub async fn upsert_document_with_chunks(
         &self,
+        tenant_id: &str,
         doc_id: &str,
         title: &str,
         metadata: &JsonValue,
@@ -85,13 +105,14 @@ impl PgStore {
             .map_err(|e| RagError::Database(format!("begin tx failed: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO documents (doc_id, title, metadata, updated_at)
-             VALUES ($1, $2, $3, NOW())
-             ON CONFLICT (doc_id) DO UPDATE
+            "INSERT INTO documents (tenant_id, doc_id, title, metadata, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (tenant_id, doc_id) DO UPDATE
              SET title = EXCLUDED.title,
                  metadata = EXCLUDED.metadata,
                  updated_at = NOW()",
         )
+        .bind(tenant_id)
         .bind(doc_id)
         .bind(title)
         .bind(metadata)
@@ -99,7 +120,8 @@ impl PgStore {
         .await
         .map_err(|e| RagError::Database(format!("upsert document failed: {e}")))?;
 
-        sqlx::query("DELETE FROM chunks WHERE doc_id = $1")
+        sqlx::query("DELETE FROM chunks WHERE tenant_id = $1 AND doc_id = $2")
+            .bind(tenant_id)
             .bind(doc_id)
             .execute(&mut *tx)
             .await
@@ -108,9 +130,10 @@ impl PgStore {
         for (chunk, emb) in chunks.iter().zip(embeddings.iter()) {
             let vec_literal = vector_to_pg_literal(emb);
             sqlx::query(
-                "INSERT INTO chunks (id, doc_id, chunk_index, content, char_start, char_end, embedding)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector)",
+                "INSERT INTO chunks (tenant_id, id, doc_id, chunk_index, content, char_start, char_end, embedding)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector)",
             )
+            .bind(tenant_id)
             .bind(&chunk.chunk_id)
             .bind(&chunk.doc_id)
             .bind(chunk.chunk_index as i32)
@@ -131,7 +154,12 @@ impl PgStore {
     }
 
     /// BM25-style PostgreSQL full-text search using GIN-indexed tsvector and length-normalized ts_rank_cd.
-    pub async fn search_bm25(&self, query: &str, top_k: usize) -> RagResult<Vec<RetrievedChunk>> {
+    pub async fn search_bm25(
+        &self,
+        tenant_id: &str,
+        query: &str,
+        top_k: usize,
+    ) -> RagResult<Vec<RetrievedChunk>> {
         let tsquery = build_or_tsquery(query);
         if tsquery.is_empty() {
             return Ok(Vec::new());
@@ -146,13 +174,15 @@ impl PgStore {
                 c.content,
                 c.char_start,
                 c.char_end,
-                ts_rank_cd(c.content_tsv, to_tsquery('english', $1), 32)::double precision AS bm25_score
+                ts_rank_cd(c.content_tsv, to_tsquery('english', $2), 32)::double precision AS bm25_score
              FROM chunks c
-             JOIN documents d ON d.doc_id = c.doc_id
-             WHERE c.content_tsv @@ to_tsquery('english', $1)
+             JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
+             WHERE c.tenant_id = $1
+               AND c.content_tsv @@ to_tsquery('english', $2)
              ORDER BY bm25_score DESC, c.id ASC
-             LIMIT $2",
+             LIMIT $3",
         )
+        .bind(tenant_id)
         .bind(&tsquery)
         .bind(top_k as i64)
         .fetch_all(&self.pool)
@@ -180,9 +210,10 @@ impl PgStore {
             .collect())
     }
 
-    /// Dense HNSW cosine-similarity search via pgvector `<=>` operator.
+    /// Dense HNSW cosine-similarity search via pgvector `<=>` operator, strictly scoped to `tenant_id`.
     pub async fn search_dense(
         &self,
+        tenant_id: &str,
         embedding: &[f32],
         top_k: usize,
     ) -> RagResult<Vec<RetrievedChunk>> {
@@ -197,12 +228,14 @@ impl PgStore {
                 c.content,
                 c.char_start,
                 c.char_end,
-                (1.0 - (c.embedding <=> $1::vector))::double precision AS dense_score
+                (1.0 - (c.embedding <=> $2::vector))::double precision AS dense_score
              FROM chunks c
-             JOIN documents d ON d.doc_id = c.doc_id
-             ORDER BY c.embedding <=> $1::vector ASC, c.id ASC
-             LIMIT $2",
+             JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
+             WHERE c.tenant_id = $1
+             ORDER BY c.embedding <=> $2::vector ASC, c.id ASC
+             LIMIT $3",
         )
+        .bind(tenant_id)
         .bind(&vec_literal)
         .bind(top_k as i64)
         .fetch_all(&self.pool)
@@ -233,13 +266,14 @@ impl PgStore {
     /// Single-query weighted SQL Reciprocal Rank Fusion (RRF) combining BM25 FTS and pgvector HNSW dense search.
     pub async fn search_hybrid_rrf(
         &self,
+        tenant_id: &str,
         query: &str,
         embedding: &[f32],
         params: HybridRrfParams,
     ) -> RagResult<Vec<RetrievedChunk>> {
         let tsquery = build_or_tsquery(query);
         if tsquery.is_empty() {
-            return self.search_dense(embedding, params.top_k).await;
+            return self.search_dense(tenant_id, embedding, params.top_k).await;
         }
         let vec_literal = vector_to_pg_literal(embedding);
         let pool_limit = params.candidate_pool.max(params.top_k) as i64;
@@ -249,30 +283,32 @@ impl PgStore {
                 SELECT
                     id,
                     ROW_NUMBER() OVER (
-                        ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', $1), 32) DESC, id ASC
+                        ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', $2), 32) DESC, id ASC
                     ) AS r_bm25,
-                    ts_rank_cd(content_tsv, to_tsquery('english', $1), 32)::double precision AS bm25_score
+                    ts_rank_cd(content_tsv, to_tsquery('english', $2), 32)::double precision AS bm25_score
                 FROM chunks
-                WHERE content_tsv @@ to_tsquery('english', $1)
+                WHERE tenant_id = $1
+                  AND content_tsv @@ to_tsquery('english', $2)
                 ORDER BY bm25_score DESC, id ASC
-                LIMIT $3
+                LIMIT $4
             ),
             dense_ranked AS (
                 SELECT
                     id,
                     ROW_NUMBER() OVER (
-                        ORDER BY embedding <=> $2::vector ASC, id ASC
+                        ORDER BY embedding <=> $3::vector ASC, id ASC
                     ) AS r_dense,
-                    (1.0 - (embedding <=> $2::vector))::double precision AS dense_score
+                    (1.0 - (embedding <=> $3::vector))::double precision AS dense_score
                 FROM chunks
-                ORDER BY embedding <=> $2::vector ASC, id ASC
-                LIMIT $3
+                WHERE tenant_id = $1
+                ORDER BY embedding <=> $3::vector ASC, id ASC
+                LIMIT $4
             ),
             fused AS (
                 SELECT
                     COALESCE(b.id, d.id) AS id,
-                    (COALESCE($5::double precision / ($4::double precision + b.r_bm25), 0.0)
-                     + COALESCE($6::double precision / ($4::double precision + d.r_dense), 0.0))::double precision AS rrf_score,
+                    (COALESCE($6::double precision / ($5::double precision + b.r_bm25), 0.0)
+                     + COALESCE($7::double precision / ($5::double precision + d.r_dense), 0.0))::double precision AS rrf_score,
                     COALESCE(b.bm25_score, 0.0)::double precision AS bm25_score,
                     COALESCE(d.dense_score, 0.0)::double precision AS dense_score
                 FROM bm25_ranked b
@@ -290,11 +326,12 @@ impl PgStore {
                 f.bm25_score,
                 f.dense_score
             FROM fused f
-            JOIN chunks c ON c.id = f.id
-            JOIN documents d ON d.doc_id = c.doc_id
+            JOIN chunks c ON c.tenant_id = $1 AND c.id = f.id
+            JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
             ORDER BY f.rrf_score DESC, c.id ASC
-            LIMIT $7",
+            LIMIT $8",
         )
+        .bind(tenant_id)
         .bind(&tsquery)
         .bind(&vec_literal)
         .bind(pool_limit)
@@ -327,18 +364,19 @@ impl PgStore {
     pub async fn insert_query_log(&self, log: &QueryLogInsert) -> RagResult<()> {
         sqlx::query(
             "INSERT INTO query_logs (
-                request_id, client_id, query_text, retrieval_mode, cache_hit, cache_similarity,
+                request_id, tenant_id, client_id, query_text, retrieval_mode, cache_hit, cache_similarity,
                 top_k, retrieved_chunk_ids, cited_chunk_ids, grounding_score,
                 embed_ms, cache_ms, retrieve_ms, rerank_ms, generate_ms, total_ms,
                 prompt_tokens, completion_tokens, estimated_cost_usd, sampled_for_audit
              ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16,
-                $17, $18, $19, $20
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11,
+                $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21
              )",
         )
         .bind(log.request_id)
+        .bind(&log.tenant_id)
         .bind(&log.client_id)
         .bind(&log.query_text)
         .bind(log.retrieval_mode.as_str())
@@ -367,13 +405,14 @@ impl PgStore {
     pub async fn insert_audit_result(&self, rec: &AuditResultRecord) -> RagResult<()> {
         sqlx::query(
             "INSERT INTO audit_results (
-                audit_id, request_id, retrieval_mode, faithfulness_score,
+                audit_id, request_id, tenant_id, retrieval_mode, faithfulness_score,
                 citation_coverage_score, unsupported_claims, total_claims,
                 auditor_backend, rationale
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(rec.audit_id)
         .bind(rec.request_id)
+        .bind(&rec.tenant_id)
         .bind(rec.retrieval_mode.as_str())
         .bind(rec.faithfulness_score)
         .bind(rec.citation_coverage_score)

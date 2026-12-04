@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
                     documents: docs,
                     chunk_size: 800,
                     chunk_overlap: 120,
+                    tenant_id: String::new(),
                 })
                 .await?;
             done += chunk.len();
@@ -281,6 +282,7 @@ async fn evaluate_mode(
                 client_id: "rag-eval".to_string(),
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
+                tenant_id: String::new(),
             })
             .await?
             .into_inner();
@@ -393,6 +395,7 @@ async fn evaluate_semantic_cache(
                 client_id: "rag-eval-cache".to_string(),
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
+                tenant_id: String::new(),
             })
             .await?;
         let _ = cold_hist.record((t0.elapsed().as_micros() as u64).clamp(1, 60_000_000));
@@ -411,6 +414,7 @@ async fn evaluate_semantic_cache(
                 client_id: "rag-eval-cache".to_string(),
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
+                tenant_id: String::new(),
             })
             .await?
             .into_inner();
@@ -807,6 +811,7 @@ async fn run_cache_threshold_sweep(
                 client_id: "rag-eval-sweep-seed".to_string(),
                 cache_threshold_override: 0.9999,
                 cache_read_only: false,
+                tenant_id: String::new(),
             })
             .await?;
     }
@@ -834,6 +839,7 @@ async fn run_cache_threshold_sweep(
                     client_id: "rag-eval-sweep".to_string(),
                     cache_threshold_override: tau,
                     cache_read_only: true,
+                    tenant_id: String::new(),
                 })
                 .await?
                 .into_inner();

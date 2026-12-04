@@ -191,6 +191,12 @@ To guarantee zero-downtime degradation when the semantic cache layer fails, `rag
    - After the 5s cooldown, the `HalfOpen` probe automatically detects the wiped ephemeral RediSearch HNSW index (`no such index`), recreates `idx:rag_cache` (and `rag-auditors` on `NOGROUP`), and closes the breaker (`Cache Circuit Breaker : closed`).
    - The very next query returns a live Redis semantic cache **HIT (`sim=1.0000`)** in **`5.37 ms` total** (`cache = 0.71 ms`, `0` tokens, `$0.000000`).
 
+#### E. End-to-End Multi-Tenant Isolation (`tenant_id`)
+Every ingestion, retrieval, cache lookup, rate-limit bucket, and async audit is strictly scoped to a validated `tenant_id` (passed via proto field or `x-tenant-id` gRPC metadata header, defaulting to `default`):
+- **PostgreSQL (`migrations/0002_multi_tenancy.sql`, `crates/rag-store`):** Composite keys `(tenant_id, doc_id)` / `(tenant_id, id)` allow distinct tenants to ingest identical `doc_id`s safely, every BM25/dense/RRF query filters `WHERE tenant_id = $1`, and pool connections enable `pgvector 0.8+` `SET hnsw.iterative_scan = relaxed_order` so small tenants maintain full HNSW recall alongside large tenants.
+- **Redis Stack HNSW (`idx:rag_cache_v2`, `crates/rag-cache`):** Semantic cache lookups enforce `(@tenant_id:{<escaped>} @mode:{<mode>})=>[KNN 1 ...]` with strict `[a-z0-9_-]` input validation at the gRPC boundary to block RediSearch TAG injection.
+- **Live Verification (`acme-corp` vs. `globex-inc` alongside 3,633 `default` NFCorpus docs):** Both tenants ingested `doc_id="policy-1"` with distinct confidential payloads. Identical queries returned `Cache: MISS` across tenants (zero cross-tenant vector/BM25/cache leakage), then tenant-scoped **Cache HITs (`sim=1.0000`)** in **`4.12 ms`** (`globex-inc`) and **`8.74 ms`** (`acme-corp`), while injection payloads (`acme} | @mode:{bm25`) were rejected with `InvalidArgument`.
+
 ---
 
 ## Switching to Live ONNX Models & OpenRouter / vLLM

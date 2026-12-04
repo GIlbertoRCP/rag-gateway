@@ -53,6 +53,8 @@ enum Commands {
         chunk_overlap: u32,
         #[arg(long, default_value_t = 25)]
         batch_size: usize,
+        #[arg(short = 't', long, default_value = "default")]
+        tenant: String,
     },
 
     /// Execute a single RAG query with selectable retrieval strategy
@@ -69,6 +71,8 @@ enum Commands {
         header_mode: bool,
         #[arg(long, default_value = "ragctl-user")]
         client_id: String,
+        #[arg(short = 't', long, default_value = "default")]
+        tenant: String,
         /// Use server-streaming QueryStream RPC (prints retrieved sources first, then streamed tokens + TTFT)
         #[arg(long, default_value_t = false)]
         stream: bool,
@@ -93,6 +97,8 @@ enum Commands {
         /// Optional JSONL queries file (BEIR `queries.jsonl`); uses built-in queries if omitted
         #[arg(long)]
         queries_file: Option<PathBuf>,
+        #[arg(short = 't', long, default_value = "default")]
+        tenant: String,
     },
 }
 
@@ -137,6 +143,7 @@ async fn main() -> Result<()> {
             chunk_size,
             chunk_overlap,
             batch_size,
+            tenant,
         } => {
             let f = File::open(&file)
                 .with_context(|| format!("failed to open corpus file {}", file.display()))?;
@@ -168,6 +175,7 @@ async fn main() -> Result<()> {
                             documents: std::mem::take(&mut batch),
                             chunk_size,
                             chunk_overlap,
+                            tenant_id: tenant.clone(),
                         })
                         .await?
                         .into_inner();
@@ -182,6 +190,7 @@ async fn main() -> Result<()> {
                         documents: batch,
                         chunk_size,
                         chunk_overlap,
+                        tenant_id: tenant.clone(),
                     })
                     .await?
                     .into_inner();
@@ -190,7 +199,7 @@ async fn main() -> Result<()> {
             }
 
             println!(
-                "Ingested {total_docs} documents ({total_chunks} chunks) in {:.1} ms",
+                "Ingested {total_docs} documents ({total_chunks} chunks) into tenant '{tenant}' in {:.1} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -202,6 +211,7 @@ async fn main() -> Result<()> {
             bypass_cache,
             header_mode,
             client_id,
+            tenant,
             stream,
         } => {
             let parsed_mode = RetrievalMode::from_str(&mode).map_err(anyhow::Error::msg)?;
@@ -217,6 +227,7 @@ async fn main() -> Result<()> {
                 client_id,
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
+                tenant_id: tenant,
             });
             if header_mode {
                 req.metadata_mut().insert(
@@ -405,18 +416,20 @@ async fn main() -> Result<()> {
             bypass_cache,
             repeat_ratio,
             queries_file,
+            tenant,
         } => {
             let parsed_mode = RetrievalMode::from_str(&mode).map_err(anyhow::Error::msg)?;
             let query_pool = load_bench_queries(queries_file)?;
-            run_load_bench(
-                cli.addr,
-                parsed_mode,
-                concurrency.max(1),
-                requests.max(1),
+            run_load_bench(BenchConfig {
+                addr: cli.addr,
+                mode: parsed_mode,
+                concurrency: concurrency.max(1),
+                total_requests: requests.max(1),
                 bypass_cache,
-                repeat_ratio.clamp(0.0, 1.0),
+                repeat_ratio: repeat_ratio.clamp(0.0, 1.0),
                 query_pool,
-            )
+                tenant_id: tenant,
+            })
             .await?;
         }
     }
@@ -457,7 +470,7 @@ fn load_bench_queries(path: Option<PathBuf>) -> Result<Vec<String>> {
     ])
 }
 
-async fn run_load_bench(
+struct BenchConfig {
     addr: String,
     mode: RetrievalMode,
     concurrency: usize,
@@ -465,7 +478,20 @@ async fn run_load_bench(
     bypass_cache: bool,
     repeat_ratio: f64,
     query_pool: Vec<String>,
-) -> Result<()> {
+    tenant_id: String,
+}
+
+async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
+    let BenchConfig {
+        addr,
+        mode,
+        concurrency,
+        total_requests,
+        bypass_cache,
+        repeat_ratio,
+        query_pool,
+        tenant_id,
+    } = cfg;
     let hist = Arc::new(Mutex::new(Histogram::<u64>::new_with_bounds(
         1, 60_000_000, 3,
     )?));
@@ -481,6 +507,7 @@ async fn run_load_bench(
 
     for worker_id in 0..concurrency {
         let addr = addr.clone();
+        let tenant_id = tenant_id.clone();
         let hist = Arc::clone(&hist);
         let completed = Arc::clone(&completed);
         let cache_hits = Arc::clone(&cache_hits);
@@ -515,6 +542,7 @@ async fn run_load_bench(
                         client_id: format!("bench-worker-{worker_id}"),
                         cache_threshold_override: 0.0,
                         cache_read_only: false,
+                        tenant_id: tenant_id.clone(),
                     })
                     .await;
 

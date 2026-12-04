@@ -11,8 +11,9 @@ use rag_core::cache_guard::check_semantic_cache_safety;
 use rag_core::chunker::chunk_document;
 use rag_core::citation::verify_citations;
 use rag_core::{
-    should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, CircuitBreaker, GatewayConfig,
-    MetricsRegistry, RetrievalMode, StageLatenciesMs, TokenBucketLimiter, TokenUsage,
+    normalize_tenant_id, should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, CircuitBreaker,
+    GatewayConfig, MetricsRegistry, RetrievalMode, StageLatenciesMs, TokenBucketLimiter,
+    TokenUsage,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
@@ -74,8 +75,19 @@ impl GatewayService {
         }
     }
 
+    fn resolve_tenant_id<T>(req: &Request<T>, body_tenant: &str) -> Result<String, Status> {
+        if let Some(raw_hdr) = req.metadata().get("x-tenant-id") {
+            let hdr_str = raw_hdr
+                .to_str()
+                .map_err(|_| Status::invalid_argument("x-tenant-id header is not valid ASCII"))?;
+            return normalize_tenant_id(hdr_str).map_err(Status::invalid_argument);
+        }
+        normalize_tenant_id(body_tenant).map_err(Status::invalid_argument)
+    }
+
     async fn lookup_cache_guarded(
         &self,
+        tenant_id: &str,
         embedding: &[f32],
         mode: RetrievalMode,
         threshold_override: Option<f64>,
@@ -88,7 +100,7 @@ impl GatewayService {
         match tokio::time::timeout(
             timeout,
             self.cache
-                .lookup_semantic_cache(embedding, mode, threshold_override),
+                .lookup_semantic_cache(tenant_id, embedding, mode, threshold_override),
         )
         .await
         {
@@ -118,6 +130,7 @@ impl GatewayService {
 
     async fn store_cache_guarded(
         &self,
+        tenant_id: &str,
         query_text: &str,
         embedding: &[f32],
         mode: RetrievalMode,
@@ -130,7 +143,7 @@ impl GatewayService {
         match tokio::time::timeout(
             timeout,
             self.cache
-                .store_semantic_cache(query_text, embedding, mode, payload),
+                .store_semantic_cache(tenant_id, query_text, embedding, mode, payload),
         )
         .await
         {
@@ -161,13 +174,15 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<QueryResponse>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
+        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
         let client_id = self.resolve_client_id(&request);
+        let rate_key = format!("{tenant_id}:{client_id}");
 
-        if !self.limiter.allow(&client_id) {
+        if !self.limiter.allow(&rate_key) {
             self.metrics.record_rate_limited();
-            tracing::warn!(%request_id, %client_id, "Request rejected by token-bucket rate limiter");
+            tracing::warn!(%request_id, %tenant_id, %client_id, "Request rejected by token-bucket rate limiter");
             return Err(Status::resource_exhausted(format!(
-                "rate limit exceeded for client '{client_id}'"
+                "rate limit exceeded for tenant '{tenant_id}' client '{client_id}'"
             )));
         }
 
@@ -201,7 +216,7 @@ impl RagGateway for GatewayService {
         if !body.bypass_cache {
             let cache_start = Instant::now();
             if let Some(hit) = self
-                .lookup_cache_guarded(&query_embedding, mode, threshold_override)
+                .lookup_cache_guarded(&tenant_id, &query_embedding, mode, threshold_override)
                 .await
             {
                 let guard_rejected = if self.cfg.semantic_cache_polarity_guard {
@@ -248,6 +263,7 @@ impl RagGateway for GatewayService {
 
                     let log_entry = QueryLogInsert {
                         request_id,
+                        tenant_id: tenant_id.clone(),
                         client_id: client_id.clone(),
                         query_text: query_text.clone(),
                         retrieval_mode: mode,
@@ -309,11 +325,16 @@ impl RagGateway for GatewayService {
         let retrieve_start = Instant::now();
         let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(15);
         let mut chunks = match mode {
-            RetrievalMode::Bm25 => self.store.search_bm25(&query_text, top_k).await,
-            RetrievalMode::Dense => self.store.search_dense(&query_embedding, top_k).await,
+            RetrievalMode::Bm25 => self.store.search_bm25(&tenant_id, &query_text, top_k).await,
+            RetrievalMode::Dense => {
+                self.store
+                    .search_dense(&tenant_id, &query_embedding, top_k)
+                    .await
+            }
             RetrievalMode::HybridRrf => {
                 self.store
                     .search_hybrid_rrf(
+                        &tenant_id,
                         &query_text,
                         &query_embedding,
                         HybridRrfParams {
@@ -329,6 +350,7 @@ impl RagGateway for GatewayService {
             RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
                 self.store
                     .search_hybrid_rrf(
+                        &tenant_id,
                         &query_text,
                         &query_embedding,
                         HybridRrfParams {
@@ -422,6 +444,7 @@ impl RagGateway for GatewayService {
 
         let log_entry = QueryLogInsert {
             request_id,
+            tenant_id: tenant_id.clone(),
             client_id: client_id.clone(),
             query_text: query_text.clone(),
             retrieval_mode: mode,
@@ -440,12 +463,19 @@ impl RagGateway for GatewayService {
         // requests immediately benefit; persist Postgres log -> then enqueue audit stream in background
         // (preserving the audit_results -> query_logs foreign key constraint).
         if !body.bypass_cache && !body.cache_read_only {
-            self.store_cache_guarded(&query_text, &query_embedding, mode, &cached_payload)
-                .await;
+            self.store_cache_guarded(
+                &tenant_id,
+                &query_text,
+                &query_embedding,
+                mode,
+                &cached_payload,
+            )
+            .await;
         }
 
         let audit_event = sampled_for_audit.then(|| AuditEvent {
             request_id,
+            tenant_id: tenant_id.clone(),
             query: query_text.clone(),
             retrieval_mode: mode,
             answer: generation.answer.clone(),
@@ -503,12 +533,14 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<Self::QueryStreamStream>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
+        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
         let client_id = self.resolve_client_id(&request);
+        let rate_key = format!("{tenant_id}:{client_id}");
 
-        if !self.limiter.allow(&client_id) {
+        if !self.limiter.allow(&rate_key) {
             self.metrics.record_rate_limited();
             return Err(Status::resource_exhausted(format!(
-                "rate limit exceeded for client '{client_id}'"
+                "rate limit exceeded for tenant '{tenant_id}' client '{client_id}'"
             )));
         }
 
@@ -549,7 +581,7 @@ impl RagGateway for GatewayService {
             if !body.bypass_cache {
                 let cache_start = Instant::now();
                 if let Some(hit) = svc
-                    .lookup_cache_guarded(&query_embedding, mode, threshold_override)
+                    .lookup_cache_guarded(&tenant_id, &query_embedding, mode, threshold_override)
                     .await
                 {
                     let guard_rejected = if svc.cfg.semantic_cache_polarity_guard {
@@ -628,11 +660,16 @@ impl RagGateway for GatewayService {
             let retrieve_start = Instant::now();
             let candidate_pool = (top_k * svc.cfg.candidate_pool_multiplier).max(15);
             let chunks_res = match mode {
-                RetrievalMode::Bm25 => svc.store.search_bm25(&query_text, top_k).await,
-                RetrievalMode::Dense => svc.store.search_dense(&query_embedding, top_k).await,
+                RetrievalMode::Bm25 => svc.store.search_bm25(&tenant_id, &query_text, top_k).await,
+                RetrievalMode::Dense => {
+                    svc.store
+                        .search_dense(&tenant_id, &query_embedding, top_k)
+                        .await
+                }
                 RetrievalMode::HybridRrf => {
                     svc.store
                         .search_hybrid_rrf(
+                            &tenant_id,
                             &query_text,
                             &query_embedding,
                             HybridRrfParams {
@@ -648,6 +685,7 @@ impl RagGateway for GatewayService {
                 RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
                     svc.store
                         .search_hybrid_rrf(
+                            &tenant_id,
                             &query_text,
                             &query_embedding,
                             HybridRrfParams {
@@ -796,8 +834,14 @@ impl RagGateway for GatewayService {
             };
 
             if !body.bypass_cache && !body.cache_read_only {
-                svc.store_cache_guarded(&query_text, &query_embedding, mode, &cached_payload)
-                    .await;
+                svc.store_cache_guarded(
+                    &tenant_id,
+                    &query_text,
+                    &query_embedding,
+                    mode,
+                    &cached_payload,
+                )
+                .await;
             }
 
             let retrieved_ids: Vec<String> = chunks.iter().map(|c| c.chunk_id.clone()).collect();
@@ -809,6 +853,7 @@ impl RagGateway for GatewayService {
 
             let log_entry = QueryLogInsert {
                 request_id,
+                tenant_id: tenant_id.clone(),
                 client_id,
                 query_text: query_text.clone(),
                 retrieval_mode: mode,
@@ -824,6 +869,7 @@ impl RagGateway for GatewayService {
             };
             let audit_event = sampled_for_audit.then_some(AuditEvent {
                 request_id,
+                tenant_id,
                 query: query_text,
                 retrieval_mode: mode,
                 answer: generation.answer,
@@ -863,6 +909,7 @@ impl RagGateway for GatewayService {
         request: Request<IngestRequest>,
     ) -> Result<Response<IngestResponse>, Status> {
         let start = Instant::now();
+        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
         let req = request.into_inner();
         let chunk_size = if req.chunk_size == 0 {
             800usize
@@ -900,7 +947,14 @@ impl RagGateway for GatewayService {
             let metadata = serde_json::to_value(&doc.metadata).unwrap_or(serde_json::json!({}));
             let inserted = self
                 .store
-                .upsert_document_with_chunks(doc_id, &doc.title, &metadata, &chunks, &embeddings)
+                .upsert_document_with_chunks(
+                    &tenant_id,
+                    doc_id,
+                    &doc.title,
+                    &metadata,
+                    &chunks,
+                    &embeddings,
+                )
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
 

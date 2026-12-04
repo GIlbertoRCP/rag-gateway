@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use rag_core::{AuditEvent, CachedAnswer, RagError, RagResult, RetrievalMode, EMBEDDING_DIM};
+use rag_core::{
+    escape_redis_tag, AuditEvent, CachedAnswer, RagError, RagResult, RetrievalMode, EMBEDDING_DIM,
+};
 use redis::aio::ConnectionManager;
 use redis::Value;
 use uuid::Uuid;
 
-const CACHE_INDEX_NAME: &str = "idx:rag_cache";
-const CACHE_KEY_PREFIX: &str = "rag:cache:";
+const CACHE_INDEX_NAME: &str = "idx:rag_cache_v2";
+const CACHE_KEY_PREFIX: &str = "rag:cache:v2:";
 
 #[derive(Debug, Clone)]
 pub struct SemanticCacheHit {
@@ -68,6 +70,8 @@ impl RedisBackend {
             .arg(1)
             .arg(CACHE_KEY_PREFIX)
             .arg("SCHEMA")
+            .arg("tenant_id")
+            .arg("TAG")
             .arg("mode")
             .arg("TAG")
             .arg("query_text")
@@ -108,10 +112,11 @@ impl RedisBackend {
         }
     }
 
-    /// Searches Redis Stack HNSW index for the nearest cached query in the same retrieval mode.
+    /// Searches Redis Stack HNSW index for the nearest cached query in the same tenant and retrieval mode.
     /// Returns a hit if cosine similarity >= `threshold_override.unwrap_or(self.similarity_threshold)`.
     pub async fn lookup_semantic_cache(
         &self,
+        tenant_id: &str,
         embedding: &[f32],
         mode: RetrievalMode,
         threshold_override: Option<f64>,
@@ -119,7 +124,8 @@ impl RedisBackend {
         let mut conn = self.conn.clone();
         let vec_bytes = f32_slice_to_le_bytes(embedding);
         let filter = format!(
-            "(@mode:{{{}}})=>[KNN 1 @embedding $vec AS score]",
+            "(@tenant_id:{{{}}} @mode:{{{}}})=>[KNN 1 @embedding $vec AS score]",
+            escape_redis_tag(tenant_id),
             mode.as_redis_tag()
         );
 
@@ -144,7 +150,7 @@ impl RedisBackend {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().to_ascii_lowercase().contains("no such index") => {
+            Err(e) if e.to_string().to_ascii_lowercase().contains("such index") => {
                 tracing::warn!(
                     "RediSearch index '{CACHE_INDEX_NAME}' missing (ephemeral Redis restart); recreating"
                 );
@@ -189,9 +195,10 @@ impl RedisBackend {
         }))
     }
 
-    /// Stores a query embedding and grounded response into Redis Stack with TTL expiration.
+    /// Stores a query embedding and grounded response into Redis Stack with TTL expiration, scoped to `tenant_id`.
     pub async fn store_semantic_cache(
         &self,
+        tenant_id: &str,
         query_text: &str,
         embedding: &[f32],
         mode: RetrievalMode,
@@ -205,6 +212,8 @@ impl RedisBackend {
 
         let _: () = redis::cmd("HSET")
             .arg(&key)
+            .arg("tenant_id")
+            .arg(tenant_id)
             .arg("mode")
             .arg(mode.as_redis_tag())
             .arg("query_text")

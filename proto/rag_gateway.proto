@@ -42,6 +42,8 @@ message QueryRequest {
   double cache_threshold_override = 6;
   // When true, checks semantic cache without writing new entries on a miss (useful for threshold sweeps).
   bool cache_read_only = 7;
+  // Optional tenant namespace (may also be passed via `x-tenant-id` metadata header; defaults to "default").
+  string tenant_id = 8;
 }
 
 message RetrievedChunk {
@@ -145,6 +147,8 @@ message IngestRequest {
   uint32 chunk_size = 2;
   // Chunk overlap in characters (default: 120).
   uint32 chunk_overlap = 3;
+  // Optional tenant namespace (may also be passed via `x-tenant-id` metadata header; defaults to "default").
+  string tenant_id = 4;
 }
 
 message IngestResponse {
