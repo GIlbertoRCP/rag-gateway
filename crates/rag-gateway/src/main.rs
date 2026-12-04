@@ -10,8 +10,8 @@ use rag_cache::RedisBackend;
 use rag_core::chunker::chunk_document;
 use rag_core::citation::verify_citations;
 use rag_core::{
-    AuditEvent, CachedAnswer, GatewayConfig, MetricsRegistry, RetrievalMode, StageLatenciesMs,
-    TokenBucketLimiter, TokenUsage,
+    should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, GatewayConfig, MetricsRegistry,
+    RetrievalMode, StageLatenciesMs, TokenBucketLimiter, TokenUsage,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
@@ -19,7 +19,7 @@ use rag_proto::v1::{
     GetMetricsRequest, GetMetricsResponse, HealthCheckRequest, HealthCheckResponse, IngestRequest,
     IngestResponse, QueryRequest, QueryResponse,
 };
-use rag_store::{PgStore, QueryLogInsert};
+use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
 use rand::Rng;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
@@ -198,6 +198,7 @@ impl RagGateway for GatewayService {
                         latencies: Some(latencies.to_proto()),
                         token_usage: Some(TokenUsage::default().to_proto()),
                         sampled_for_audit: false,
+                        reranker_triggered: hit.answer.reranker_triggered,
                     }));
                 }
                 Ok(None) => {
@@ -212,7 +213,7 @@ impl RagGateway for GatewayService {
 
         // Stage 3: Multi-strategy PostgreSQL retrieval.
         let retrieve_start = Instant::now();
-        let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(20);
+        let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(15);
         let mut chunks = match mode {
             RetrievalMode::Bm25 => self.store.search_bm25(&query_text, top_k).await,
             RetrievalMode::Dense => self.store.search_dense(&query_embedding, top_k).await,
@@ -221,20 +222,28 @@ impl RagGateway for GatewayService {
                     .search_hybrid_rrf(
                         &query_text,
                         &query_embedding,
-                        candidate_pool,
-                        top_k,
-                        self.cfg.rrf_k,
+                        HybridRrfParams {
+                            candidate_pool,
+                            top_k,
+                            rrf_k: self.cfg.rrf_k,
+                            bm25_weight: self.cfg.rrf_bm25_weight,
+                            dense_weight: self.cfg.rrf_dense_weight,
+                        },
                     )
                     .await
             }
-            RetrievalMode::HybridRerank => {
+            RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
                 self.store
                     .search_hybrid_rrf(
                         &query_text,
                         &query_embedding,
-                        candidate_pool,
-                        candidate_pool,
-                        self.cfg.rrf_k,
+                        HybridRrfParams {
+                            candidate_pool,
+                            top_k: candidate_pool,
+                            rrf_k: self.cfg.rrf_k,
+                            bm25_weight: self.cfg.rrf_bm25_weight,
+                            dense_weight: self.cfg.rrf_dense_weight,
+                        },
                     )
                     .await
             }
@@ -242,15 +251,42 @@ impl RagGateway for GatewayService {
         .map_err(|e| Status::internal(e.to_string()))?;
         latencies.retrieve_ms = elapsed_ms(retrieve_start);
 
-        // Stage 4: Optional cross-encoder reranking.
-        if mode == RetrievalMode::HybridRerank && !chunks.is_empty() {
-            let rerank_start = Instant::now();
-            chunks = self
-                .reranker
-                .rerank(&query_text, chunks, top_k)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-            latencies.rerank_ms = elapsed_ms(rerank_start);
+        // Stage 4: Optional unconditional or confidence-gated adaptive cross-encoder reranking.
+        let mut reranker_triggered = false;
+        if !chunks.is_empty() {
+            match mode {
+                RetrievalMode::HybridRerank => {
+                    reranker_triggered = true;
+                    let rerank_start = Instant::now();
+                    chunks = self
+                        .reranker
+                        .rerank(&query_text, chunks, top_k)
+                        .await
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    latencies.rerank_ms = elapsed_ms(rerank_start);
+                }
+                RetrievalMode::HybridAdaptive => {
+                    let trigger = should_trigger_adaptive_rerank(
+                        &chunks,
+                        self.cfg.adaptive_dense_threshold,
+                        self.cfg.adaptive_margin_threshold,
+                    );
+                    self.metrics.record_adaptive_decision(trigger);
+                    if trigger {
+                        reranker_triggered = true;
+                        let rerank_start = Instant::now();
+                        chunks = self
+                            .reranker
+                            .rerank(&query_text, chunks, top_k)
+                            .await
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        latencies.rerank_ms = elapsed_ms(rerank_start);
+                    } else {
+                        chunks.truncate(top_k);
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Stage 5: Grounded generation + strict citation verification.
@@ -280,6 +316,7 @@ impl RagGateway for GatewayService {
             original_prompt_tokens: generation.token_usage.prompt_tokens,
             original_completion_tokens: generation.token_usage.completion_tokens,
             original_cost_usd: generation.token_usage.estimated_cost_usd,
+            reranker_triggered,
         };
 
         let retrieved_ids: Vec<String> = chunks.iter().map(|c| c.chunk_id.clone()).collect();
@@ -365,6 +402,7 @@ impl RagGateway for GatewayService {
             latencies: Some(latencies.to_proto()),
             token_usage: Some(generation.token_usage.to_proto()),
             sampled_for_audit,
+            reranker_triggered,
         }))
     }
 

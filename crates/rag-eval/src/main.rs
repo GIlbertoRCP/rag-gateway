@@ -78,6 +78,7 @@ struct ModeSummary {
     p95_ms: f64,
     mean_retrieve_ms: f64,
     mean_rerank_ms: f64,
+    rerank_trigger_rate: f64,
     cost_per_1k_usd: f64,
     per_query_recall: HashMap<String, f64>,
 }
@@ -180,10 +181,12 @@ async fn main() -> Result<()> {
         )
         .await?;
         println!(
-            "  -> Recall@5={:.3} | MRR@10={:.3} | Faithfulness={:.3} | p95={:.2}ms | Cost/1k=${:.4}",
+            "  -> Recall@5={:.3} | MRR@10={:.3} | Faithfulness={:.3} | Rerank%={:.1}% | p50={:.2}ms | p95={:.2}ms | Cost/1k=${:.4}",
             summary.recall_at_5,
             summary.mrr_at_10,
             summary.faithfulness,
+            summary.rerank_trigger_rate * 100.0,
+            summary.p50_ms,
             summary.p95_ms,
             summary.cost_per_1k_usd
         );
@@ -229,6 +232,7 @@ async fn evaluate_mode(
     let mut ground_sum = 0.0_f64;
     let mut retrieve_ms_sum = 0.0_f64;
     let mut rerank_ms_sum = 0.0_f64;
+    let mut rerank_triggered_count = 0usize;
     let mut cost_sum = 0.0_f64;
     let mut evaluated = 0usize;
     let mut per_query_recall = HashMap::new();
@@ -308,6 +312,9 @@ async fn evaluate_mode(
         let lat = resp.latencies.unwrap_or_default();
         retrieve_ms_sum += lat.retrieve_ms;
         rerank_ms_sum += lat.rerank_ms;
+        if resp.reranker_triggered {
+            rerank_triggered_count += 1;
+        }
         cost_sum += resp
             .token_usage
             .map(|u| u.estimated_cost_usd)
@@ -327,6 +334,7 @@ async fn evaluate_mode(
         p95_ms: hist.value_at_quantile(0.95) as f64 / 1000.0,
         mean_retrieve_ms: retrieve_ms_sum / n,
         mean_rerank_ms: rerank_ms_sum / n,
+        rerank_trigger_rate: rerank_triggered_count as f64 / n,
         cost_per_1k_usd: (cost_sum / n) * 1000.0,
         per_query_recall,
     })
@@ -430,26 +438,26 @@ fn render_markdown_report(
     let _ = writeln!(md, "## 1. Retrieval Strategy Comparison\n");
     let _ = writeln!(
         md,
-        "| Mode | Queries | Recall@5 | MRR@10 | Faithfulness | Citation Grounding | p50 (ms) | p95 (ms) | Avg Retrieve (ms) | Avg Rerank (ms) | Est. Cost / 1k Queries |"
+        "| Mode | Queries | Recall@5 | MRR@10 | Faithfulness | Grounding | Rerank % | p50 (ms) | p95 (ms) | Avg Rerank (ms) | Est. Cost / 1k |"
     );
     let _ = writeln!(
         md,
-        "|------|--------:|---------:|-------:|-------------:|-------------------:|---------:|---------:|------------------:|----------------:|-----------------------:|"
+        "|------|--------:|---------:|-------:|-------------:|----------:|---------:|---------:|---------:|----------------:|---------------:|"
     );
 
     for s in summaries {
         let _ = writeln!(
             md,
-            "| `{}` | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {:.2} | {:.2} | {:.2} | ${:.4} |",
+            "| `{}` | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.1}% | {:.2} | {:.2} | {:.2} | ${:.4} |",
             s.mode,
             s.queries_evaluated,
             s.recall_at_5,
             s.mrr_at_10,
             s.faithfulness,
             s.grounding,
+            s.rerank_trigger_rate * 100.0,
             s.p50_ms,
             s.p95_ms,
-            s.mean_retrieve_ms,
             s.mean_rerank_ms,
             s.cost_per_1k_usd
         );
@@ -509,14 +517,18 @@ fn render_markdown_report(
 
         let _ = writeln!(
             md,
-            "- **Single-Query Hybrid RRF:** `hybrid_rrf` achieved Recall@5={:.3} (delta {:+.3} vs `bm25`) and MRR@10={:.3} in a single PostgreSQL CTE round-trip (avg retrieve {:.2} ms).",
-            rrf.recall_at_5, rrf_vs_bm25, rrf.mrr_at_10, rrf.mean_retrieve_ms
+            "- **Weighted Single-Query Hybrid RRF:** `hybrid_rrf` achieved Recall@5={:.3} (delta {:+.3} vs `bm25`, {:+.3} vs `dense`) and MRR@10={:.3} in a single PostgreSQL CTE round-trip (avg retrieve {:.2} ms).",
+            rrf.recall_at_5,
+            rrf_vs_bm25,
+            rrf.recall_at_5 - dense.recall_at_5,
+            rrf.mrr_at_10,
+            rrf.mean_retrieve_ms
         );
 
         if rerank_vs_rrf_recall < 0.03 && rerank_vs_rrf_mrr < 0.03 {
             let _ = writeln!(
                 md,
-                "- **Reranker Overhead Finding:** `hybrid_rerank` incurred an avg rerank stage cost of {:.2} ms (p95 delta {:+.2} ms vs `hybrid_rrf`) with minimal quality gain over `hybrid_rrf` (Recall@5 delta={:+.3}, MRR@10 delta={:+.3}). **Recommendation:** Default production traffic to `hybrid_rrf` + Redis semantic cache; reserve `hybrid_rerank` for high-stakes or ambiguous queries.",
+                "- **Reranker Overhead Finding:** `hybrid_rerank` incurred an avg rerank stage cost of {:.2} ms (p95 delta {:+.2} ms vs `hybrid_rrf`) with minimal quality gain over `hybrid_rrf` (Recall@5 delta={:+.3}, MRR@10 delta={:+.3}).",
                 rerank.mean_rerank_ms, rerank_latency_delta, rerank_vs_rrf_recall, rerank_vs_rrf_mrr
             );
         } else {
@@ -524,6 +536,25 @@ fn render_markdown_report(
                 md,
                 "- **Reranker Justification:** `hybrid_rerank` improved MRR@10 by {:+.3} and Recall@5 by {:+.3} over `hybrid_rrf` at a cost of {:+.2} ms p95 latency (avg rerank stage {:.2} ms).",
                 rerank_vs_rrf_mrr, rerank_vs_rrf_recall, rerank_latency_delta, rerank.mean_rerank_ms
+            );
+        }
+
+        if let Some(adaptive) = by_mode(RetrievalMode::HybridAdaptive) {
+            let saved_rerank_pct = (1.0 - adaptive.rerank_trigger_rate) * 100.0;
+            let avg_rerank_savings = rerank.mean_rerank_ms - adaptive.mean_rerank_ms;
+            let _ = writeln!(
+                md,
+                "- **Confidence-Gated Adaptive Router (`hybrid_adaptive`):** Skipped cross-encoder reranking on **{:.1}%** of queries (rerank rate={:.1}%), cutting avg rerank compute by **{:.1} ms/query** ({:.2} ms vs {:.2} ms) and reducing p50 latency from {:.2} ms -> **{:.2} ms** while achieving Recall@5={:.3} (delta {:+.3} vs always-on `hybrid_rerank`) and MRR@10={:.3}.",
+                saved_rerank_pct,
+                adaptive.rerank_trigger_rate * 100.0,
+                avg_rerank_savings,
+                adaptive.mean_rerank_ms,
+                rerank.mean_rerank_ms,
+                rerank.p50_ms,
+                adaptive.p50_ms,
+                adaptive.recall_at_5,
+                adaptive.recall_at_5 - rerank.recall_at_5,
+                adaptive.mrr_at_10
             );
         }
 

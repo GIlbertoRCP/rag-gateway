@@ -14,6 +14,7 @@ pub enum RetrievalMode {
     Dense,
     HybridRrf,
     HybridRerank,
+    HybridAdaptive,
 }
 
 impl RetrievalMode {
@@ -23,6 +24,7 @@ impl RetrievalMode {
             Self::Dense => "dense",
             Self::HybridRrf => "hybrid_rrf",
             Self::HybridRerank => "hybrid_rerank",
+            Self::HybridAdaptive => "hybrid_adaptive",
         }
     }
 
@@ -33,15 +35,17 @@ impl RetrievalMode {
             Self::Dense => "dense",
             Self::HybridRrf => "hybridrrf",
             Self::HybridRerank => "hybridrerank",
+            Self::HybridAdaptive => "hybridadaptive",
         }
     }
 
-    pub fn all() -> [RetrievalMode; 4] {
+    pub fn all() -> [RetrievalMode; 5] {
         [
             RetrievalMode::Bm25,
             RetrievalMode::Dense,
             RetrievalMode::HybridRrf,
             RetrievalMode::HybridRerank,
+            RetrievalMode::HybridAdaptive,
         ]
     }
 
@@ -51,6 +55,7 @@ impl RetrievalMode {
             Self::Dense => pb::RetrievalMode::Dense,
             Self::HybridRrf => pb::RetrievalMode::HybridRrf,
             Self::HybridRerank => pb::RetrievalMode::HybridRerank,
+            Self::HybridAdaptive => pb::RetrievalMode::HybridAdaptive,
         }
     }
 
@@ -61,6 +66,7 @@ impl RetrievalMode {
             pb::RetrievalMode::Dense => Some(Self::Dense),
             pb::RetrievalMode::HybridRrf => Some(Self::HybridRrf),
             pb::RetrievalMode::HybridRerank => Some(Self::HybridRerank),
+            pb::RetrievalMode::HybridAdaptive => Some(Self::HybridAdaptive),
         }
     }
 }
@@ -80,8 +86,9 @@ impl FromStr for RetrievalMode {
             "dense" => Ok(Self::Dense),
             "hybrid_rrf" | "hybrid-rrf" | "rrf" => Ok(Self::HybridRrf),
             "hybrid_rerank" | "hybrid-rerank" | "rerank" => Ok(Self::HybridRerank),
+            "hybrid_adaptive" | "hybrid-adaptive" | "adaptive" => Ok(Self::HybridAdaptive),
             other => Err(format!(
-                "unknown retrieval mode '{other}'; expected bm25|dense|hybrid_rrf|hybrid_rerank"
+                "unknown retrieval mode '{other}'; expected bm25|dense|hybrid_rrf|hybrid_rerank|hybrid_adaptive"
             )),
         }
     }
@@ -198,6 +205,8 @@ pub struct CachedAnswer {
     pub original_prompt_tokens: u32,
     pub original_completion_tokens: u32,
     pub original_cost_usd: f64,
+    #[serde(default)]
+    pub reranker_triggered: bool,
 }
 
 /// Event pushed onto Redis Streams (`rag:audit:stream`) for async faithfulness auditing.
@@ -248,11 +257,63 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-/// Reciprocal Rank Fusion score helper (1-indexed ranks).
-pub fn rrf_score(bm25_rank: Option<usize>, dense_rank: Option<usize>, k: f64) -> f64 {
-    let b = bm25_rank.map(|r| 1.0 / (k + r as f64)).unwrap_or(0.0);
-    let d = dense_rank.map(|r| 1.0 / (k + r as f64)).unwrap_or(0.0);
+/// Weighted Reciprocal Rank Fusion score helper (1-indexed ranks).
+pub fn weighted_rrf_score(
+    bm25_rank: Option<usize>,
+    dense_rank: Option<usize>,
+    k: f64,
+    bm25_weight: f64,
+    dense_weight: f64,
+) -> f64 {
+    let b = bm25_rank
+        .map(|r| bm25_weight / (k + r as f64))
+        .unwrap_or(0.0);
+    let d = dense_rank
+        .map(|r| dense_weight / (k + r as f64))
+        .unwrap_or(0.0);
     b + d
+}
+
+/// Confidence-gated adaptive reranking decision.
+/// Skips the expensive cross-encoder when retrieval already has high dense confidence
+/// and a clear margin over the runner-up candidate.
+pub fn should_trigger_adaptive_rerank(
+    candidates: &[RetrievedChunk],
+    dense_confidence_threshold: f64,
+    margin_threshold: f64,
+) -> bool {
+    if candidates.len() <= 1 {
+        return false;
+    }
+    // Evaluate top-2 unique documents by their dense cosine similarity so multiple chunks
+    // from the same document don't artificially collapse the inter-document margin.
+    let mut best_dense = f64::NEG_INFINITY;
+    let mut best_doc: Option<&str> = None;
+    for c in candidates {
+        if c.dense_score > best_dense {
+            best_dense = c.dense_score;
+            best_doc = Some(c.doc_id.as_str());
+        }
+    }
+    let mut second_dense = 0.0_f64;
+    for c in candidates {
+        if Some(c.doc_id.as_str()) != best_doc && c.dense_score > second_dense {
+            second_dense = c.dense_score;
+        }
+    }
+
+    let top1_is_top_dense = best_doc == Some(candidates[0].doc_id.as_str());
+    let margin = (best_dense - second_dense).max(0.0);
+
+    // High confidence: top-1 RRF agrees with top-1 dense, dense score is strong, and margin is clear.
+    let high_confidence =
+        top1_is_top_dense && best_dense >= dense_confidence_threshold && margin >= margin_threshold;
+    !high_confidence
+}
+
+/// Reciprocal Rank Fusion score helper (1-indexed ranks, equal weight 1.0/1.0).
+pub fn rrf_score(bm25_rank: Option<usize>, dense_rank: Option<usize>, k: f64) -> f64 {
+    weighted_rrf_score(bm25_rank, dense_rank, k, 1.0, 1.0)
 }
 
 #[cfg(test)]
@@ -275,5 +336,41 @@ mod tests {
         let c = vec![0.0_f32, 1.0, 0.0];
         assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-9);
         assert!(cosine_similarity(&a, &c).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_weighted_rrf_prioritizes_dense_over_weak_bm25() {
+        let dense_top = weighted_rrf_score(None, Some(1), 60.0, 0.25, 0.75);
+        let bm25_top = weighted_rrf_score(Some(1), None, 60.0, 0.25, 0.75);
+        assert!(dense_top > bm25_top * 2.5);
+    }
+
+    #[test]
+    fn test_adaptive_rerank_skips_high_confidence_and_triggers_ambiguous() {
+        let mk = |doc: &str, dense: f64| RetrievedChunk {
+            chunk_id: format!("{doc}#c0"),
+            doc_id: doc.to_string(),
+            doc_title: doc.to_string(),
+            chunk_index: 0,
+            content: "sample".to_string(),
+            char_start: 0,
+            char_end: 6,
+            score: dense,
+            bm25_score: 0.1,
+            dense_score: dense,
+            rerank_score: 0.0,
+        };
+
+        // High confidence: top1 dense=0.86, runner-up=0.78 (margin=0.08 >= 0.03) -> skip rerank
+        let confident = vec![mk("d1", 0.86), mk("d1", 0.84), mk("d2", 0.78)];
+        assert!(!should_trigger_adaptive_rerank(&confident, 0.78, 0.03));
+
+        // Ambiguous: close margin (0.81 vs 0.80) -> trigger rerank
+        let ambiguous = vec![mk("d1", 0.81), mk("d2", 0.80)];
+        assert!(should_trigger_adaptive_rerank(&ambiguous, 0.78, 0.03));
+
+        // Disagreement: top1 RRF is not top dense -> trigger rerank
+        let disagreement = vec![mk("d1", 0.72), mk("d2", 0.85)];
+        assert!(should_trigger_adaptive_rerank(&disagreement, 0.78, 0.03));
     }
 }

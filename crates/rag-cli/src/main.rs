@@ -236,6 +236,7 @@ async fn main() -> Result<()> {
                 resp.invalid_citations.len()
             );
             println!("Audit Sample : {}", resp.sampled_for_audit);
+            println!("Reranked     : {}", resp.reranker_triggered);
             println!(
                 "Latencies ms : total={:.2} | embed={:.2} cache={:.2} retrieve={:.2} rerank={:.2} generate={:.2}",
                 lat.total_ms,
@@ -281,6 +282,14 @@ async fn main() -> Result<()> {
                 "Est. Saved by Cache    : {} tokens (${:.6})",
                 m.estimated_tokens_saved, m.estimated_cost_saved_usd
             );
+            let adaptive_total = m.adaptive_rerank_triggered + m.adaptive_rerank_skipped;
+            if adaptive_total > 0 {
+                let trig_pct = m.adaptive_rerank_triggered as f64 / adaptive_total as f64 * 100.0;
+                println!(
+                    "Adaptive Rerank Gate   : {} triggered / {} skipped ({:.1}% rerank rate)",
+                    m.adaptive_rerank_triggered, m.adaptive_rerank_skipped, trig_pct
+                );
+            }
             println!("\nStage Latencies (ms):");
             println!(
                 "  {:<12} {:>10} {:>10} {:>10} {:>8}",

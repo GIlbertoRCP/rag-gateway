@@ -15,6 +15,15 @@ pub struct PgStore {
     pool: PgPool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct HybridRrfParams {
+    pub candidate_pool: usize,
+    pub top_k: usize,
+    pub rrf_k: f64,
+    pub bm25_weight: f64,
+    pub dense_weight: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryLogInsert {
     pub request_id: Uuid,
@@ -221,21 +230,19 @@ impl PgStore {
             .collect())
     }
 
-    /// Single-query SQL Reciprocal Rank Fusion (RRF) combining BM25 FTS and pgvector HNSW dense search.
+    /// Single-query weighted SQL Reciprocal Rank Fusion (RRF) combining BM25 FTS and pgvector HNSW dense search.
     pub async fn search_hybrid_rrf(
         &self,
         query: &str,
         embedding: &[f32],
-        candidate_pool: usize,
-        top_k: usize,
-        rrf_k: f64,
+        params: HybridRrfParams,
     ) -> RagResult<Vec<RetrievedChunk>> {
         let tsquery = build_or_tsquery(query);
         if tsquery.is_empty() {
-            return self.search_dense(embedding, top_k).await;
+            return self.search_dense(embedding, params.top_k).await;
         }
         let vec_literal = vector_to_pg_literal(embedding);
-        let pool_limit = candidate_pool.max(top_k) as i64;
+        let pool_limit = params.candidate_pool.max(params.top_k) as i64;
 
         let rows = sqlx::query(
             "WITH bm25_ranked AS (
@@ -264,8 +271,8 @@ impl PgStore {
             fused AS (
                 SELECT
                     COALESCE(b.id, d.id) AS id,
-                    (COALESCE(1.0 / ($4::double precision + b.r_bm25), 0.0)
-                     + COALESCE(1.0 / ($4::double precision + d.r_dense), 0.0))::double precision AS rrf_score,
+                    (COALESCE($5::double precision / ($4::double precision + b.r_bm25), 0.0)
+                     + COALESCE($6::double precision / ($4::double precision + d.r_dense), 0.0))::double precision AS rrf_score,
                     COALESCE(b.bm25_score, 0.0)::double precision AS bm25_score,
                     COALESCE(d.dense_score, 0.0)::double precision AS dense_score
                 FROM bm25_ranked b
@@ -286,13 +293,15 @@ impl PgStore {
             JOIN chunks c ON c.id = f.id
             JOIN documents d ON d.doc_id = c.doc_id
             ORDER BY f.rrf_score DESC, c.id ASC
-            LIMIT $5",
+            LIMIT $7",
         )
         .bind(&tsquery)
         .bind(&vec_literal)
         .bind(pool_limit)
-        .bind(rrf_k)
-        .bind(top_k as i64)
+        .bind(params.rrf_k)
+        .bind(params.bm25_weight)
+        .bind(params.dense_weight)
+        .bind(params.top_k as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| RagError::Database(format!("hybrid_rrf search failed: {e}")))?;

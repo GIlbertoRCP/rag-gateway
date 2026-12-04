@@ -42,6 +42,8 @@ pub struct MetricsSnapshot {
     pub rerank_latency: LatencySnapshot,
     pub generate_latency: LatencySnapshot,
     pub total_latency: LatencySnapshot,
+    pub adaptive_rerank_triggered: u64,
+    pub adaptive_rerank_skipped: u64,
 }
 
 impl MetricsSnapshot {
@@ -62,6 +64,8 @@ impl MetricsSnapshot {
             rerank_latency: Some(self.rerank_latency.to_proto()),
             generate_latency: Some(self.generate_latency.to_proto()),
             total_latency: Some(self.total_latency.to_proto()),
+            adaptive_rerank_triggered: self.adaptive_rerank_triggered,
+            adaptive_rerank_skipped: self.adaptive_rerank_skipped,
         }
     }
 }
@@ -100,6 +104,8 @@ pub struct MetricsRegistry {
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     tokens_saved: AtomicU64,
+    adaptive_rerank_triggered: AtomicU64,
+    adaptive_rerank_skipped: AtomicU64,
     histograms: Mutex<StageHistograms>,
 }
 
@@ -119,12 +125,23 @@ impl MetricsRegistry {
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
             tokens_saved: AtomicU64::new(0),
+            adaptive_rerank_triggered: AtomicU64::new(0),
+            adaptive_rerank_skipped: AtomicU64::new(0),
             histograms: Mutex::new(StageHistograms::new()),
         }
     }
 
     pub fn record_rate_limited(&self) {
         self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_adaptive_decision(&self, triggered: bool) {
+        if triggered {
+            self.adaptive_rerank_triggered
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.adaptive_rerank_skipped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_query(
@@ -187,6 +204,8 @@ impl MetricsRegistry {
             rerank_latency: snap_hist(&h.rerank),
             generate_latency: snap_hist(&h.generate),
             total_latency: snap_hist(&h.total),
+            adaptive_rerank_triggered: self.adaptive_rerank_triggered.load(Ordering::Relaxed),
+            adaptive_rerank_skipped: self.adaptive_rerank_skipped.load(Ordering::Relaxed),
         }
     }
 }

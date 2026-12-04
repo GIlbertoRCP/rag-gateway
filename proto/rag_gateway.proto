@@ -22,6 +22,7 @@ enum RetrievalMode {
   RETRIEVAL_MODE_DENSE = 2;
   RETRIEVAL_MODE_HYBRID_RRF = 3;
   RETRIEVAL_MODE_HYBRID_RERANK = 4;
+  RETRIEVAL_MODE_HYBRID_ADAPTIVE = 5;
 }
 
 message QueryRequest {
@@ -87,6 +88,7 @@ message QueryResponse {
   StageLatenciesMs latencies = 10;
   TokenUsage token_usage = 11;
   bool sampled_for_audit = 12;
+  bool reranker_triggered = 13;
 }
 
 message DocumentInput {
@@ -135,6 +137,8 @@ message GetMetricsResponse {
   LatencyPercentiles rerank_latency = 13;
   LatencyPercentiles generate_latency = 14;
   LatencyPercentiles total_latency = 15;
+  uint64 adaptive_rerank_triggered = 16;
+  uint64 adaptive_rerank_skipped = 17;
 }
 
 message HealthCheckRequest {}
