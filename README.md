@@ -107,25 +107,35 @@ docker compose run --rm rag-tools ragctl bench \
   --repeat-ratio 0.6
 ```
 
-### Sample Measured Results — Official BEIR SciFact (5,183 Abstracts, 300 Test Queries)
-Reproducible via `./eval/download_beir.sh scifact` and `rag-eval --dataset eval/datasets/scifact --output eval/reports/beir_scifact_report.md` against containerized PostgreSQL 16 (`pgvector` HNSW + `tsvector` GIN) and Redis Stack (`RediSearch` HNSW + Streams):
+### Measured Empirical Results — Official BEIR SciFact (5,183 Abstracts, 300 Test Queries)
 
-| Mode | Recall@5 | MRR@10 | Faithfulness | Citation Grounding | p50 (ms) | p95 (ms) | Est. Cost / 1k |
-|------|---------:|-------:|-------------:|-------------------:|---------:|---------:|---------------:|
-| `bm25` | 0.444 | 0.320 | 0.932 | 0.998 | 49.60 | 148.35 | $0.1767 |
-| `dense` | 0.432 | 0.353 | 0.936 | 1.000 | 38.94 | 51.23 | $0.1590 |
-| `hybrid_rrf` | 0.492 | 0.404 | 0.937 | 1.000 | 53.47 | 80.83 | $0.1703 |
-| `hybrid_rerank` | **0.561** | **0.500** | **0.937** | 0.999 | 51.39 | 90.17 | $0.1672 |
+Reproducible via `./eval/download_beir.sh scifact` and `rag-eval` against containerized PostgreSQL 16 (`pgvector` HNSW + `tsvector` GIN) and Redis Stack (`RediSearch` HNSW + Streams).
 
-**Key Empirical Takeaways:**
-- **Dense-Only Regressed vs. BM25 on Biomedical Jargon:** `dense` Recall@5 (`0.432`) trailed `bm25` (`0.444`, `-0.012`) on exact-acronym/gene queries, despite being faster at p95 (`51.23 ms` vs `148.35 ms`).
-- **Single-Query SQL Hybrid RRF Beat Both:** `hybrid_rrf` gained **+4.8 pts Recall@5** (`0.492`) and **+8.4 pts MRR@10** (`0.404`) over `bm25` in one PostgreSQL CTE round-trip (`80.83 ms` p95).
-- **Reranking Justified Its Overhead:** `hybrid_rerank` added only `+9.34 ms` p95 latency over `hybrid_rrf` while lifting Recall@5 by **+6.9 pts** (`0.561`) and MRR@10 by **+9.6 pts** (`0.500`).
-- **High-Concurrency gRPC Load Test (`ragctl bench --mode hybrid_rerank --concurrency 16 --requests 300`, 5,183-doc SciFact corpus):**
-  - **Cold cache (0% hit rate):** `138.5 req/s`, `p50 = 108.73 ms`, `p95 = 183.29 ms`, `p99 = 218.24 ms` (`0` errors)
-  - **Warm Redis Stack semantic cache (100% hit rate):** **`12,260.7 req/s`** (**88.5x throughput**), `p50 = 1.05 ms`, **`p95 = 2.14 ms`** (**85.6x faster**), `p99 = 2.81 ms` (`0` errors)
+#### A. Native In-Process Rust ONNX Runtime (`BAAI/bge-small-en-v1.5` + `jina-reranker-v1-turbo-en`)
+Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transformer bi-encoder and cross-encoder inference directly inside the Rust gRPC server with zero Python runtime:
 
-Full auto-generated BEIR SciFact report (including top-20 per-query divergence table): [`eval/reports/beir_scifact_report.md`](eval/reports/beir_scifact_report.md).
+| Mode | Recall@5 | MRR@10 | Faithfulness | Citation Grounding | p50 (ms) | p95 (ms) | Avg Rerank (ms) | Est. Cost / 1k |
+|------|---------:|-------:|-------------:|-------------------:|---------:|---------:|----------------:|---------------:|
+| `bm25` | 0.444 | 0.320 | 0.932 | 0.998 | 73.73 | 195.71 | 0.00 | $0.1767 |
+| **`dense` (`bge-small-en-v1.5`)** | **0.744** | **0.672** | 0.932 | 0.996 | **67.58** | **94.59** | 0.00 | **$0.1608** |
+| `hybrid_rrf` (unweighted RRF) | 0.718 | 0.600 | **0.935** | 0.998 | 85.44 | 132.48 | 0.00 | $0.1705 |
+| `hybrid_rerank` (`+ jina-turbo`) | **0.752** | **0.681** | 0.931 | 0.996 | 436.22 | 850.94 | 426.66 | $0.1630 |
+
+**Key Empirical Audit Findings (Where Complexity Fails to Justify Overhead):**
+- **Unweighted Hybrid RRF Regressed vs. Neural Dense:** Equal-weight RRF (`0.718` R@5, `0.600` MRR@10) underperformed `dense` (`0.744` R@5, `0.672` MRR@10) by `-2.6 pts` R@5 and `-7.2 pts` MRR@10 while adding `+37.9 ms` p95 latency—because weak lexical `bm25` hits (`0.444` R@5) diluted strong `bge-small-en-v1.5` rankings.
+- **Cross-Encoder Reranking Was Expensive for Marginal Gain over Dense:** `hybrid_rerank` recovered the RRF drop and nudged top-5 accuracy slightly above `dense` (`+0.8 pts` R@5, `+0.9 pts` MRR@10), but inflated p95 latency **9.0x** (`850.94 ms` vs `94.59 ms`, avg rerank stage `426.66 ms` on CPU).
+- **Neural Semantic Caching (`BAAI/bge-small-en-v1.5` + Redis Stack HNSW):**
+  - Cold pass p95 `98.11 ms` -> Warm cache p95 **`9.37 ms`** (**10.47x faster**, `100%` hit rate).
+  - Live paraphrase verification: `"Does vitamin D deficiency increase the risk of developing multiple sclerosis?"` (`51.63 ms`, miss) -> `"Is low vitamin D associated with a higher likelihood of multiple sclerosis?"` (**`4.46 ms`, cosine sim `0.9365`**, `$0.00` token cost).
+
+Full neural ONNX report (with top-20 per-query divergence table): [`eval/reports/beir_scifact_onnx_report.md`](eval/reports/beir_scifact_onnx_report.md).
+
+#### B. Pure-Infrastructure / High-Concurrency Load Profile (Offline Mock ML Mode)
+Isolates Rust gRPC + PostgreSQL `pgvector`/FTS + Redis Stack + `rag-worker` overhead on the same 5,183-document SciFact index ([`eval/reports/beir_scifact_report.md`](eval/reports/beir_scifact_report.md)):
+- **`ragctl bench --mode hybrid_rerank --concurrency 16 --requests 300`:**
+  - **Cold cache (`0%` hit):** `138.5 req/s`, `p50 = 108.73 ms`, `p95 = 183.29 ms`, `p99 = 218.24 ms` (`0` errors)
+  - **Warm Redis Stack semantic cache (`100%` hit):** **`12,260.7 req/s`** (**88.5x throughput**), `p50 = 1.05 ms`, **`p95 = 2.14 ms`** (**85.6x faster**), `p99 = 2.81 ms` (`0` errors)
+- **Async Faithfulness Auditor (`rag-worker`):** `815 / 815` sampled live requests consumed via Redis Streams `XREADGROUP`, audited (`avg_faithfulness = 0.932`, `avg_citation_coverage = 0.998`), and persisted to Postgres `audit_results` off the critical path.
 
 ---
 

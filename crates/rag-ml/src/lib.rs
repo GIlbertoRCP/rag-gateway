@@ -42,7 +42,9 @@ pub fn build_reranker(cfg: &GatewayConfig) -> RagResult<Arc<dyn Reranker>> {
     match cfg.reranker_backend.trim().to_ascii_lowercase().as_str() {
         "lexical" | "mock" | "local" => Ok(Arc::new(LexicalCrossEncoderReranker::new())),
         #[cfg(feature = "onnx")]
-        "onnx" | "fastembed" => Ok(Arc::new(OnnxCrossEncoderReranker::new()?)),
+        "onnx" | "fastembed" => Ok(Arc::new(OnnxCrossEncoderReranker::new(
+            &cfg.reranker_model,
+        )?)),
         #[cfg(not(feature = "onnx"))]
         "onnx" | "fastembed" => Err(rag_core::RagError::Config(
             "RAG_RERANKER_BACKEND=onnx requires compiling with `--features onnx`".to_string(),

@@ -12,7 +12,7 @@ use hdrhistogram::Histogram;
 use rag_core::{GatewayConfig, RetrievalMode, RetrievedChunk};
 use rag_ml::build_llm;
 use rag_proto::v1::rag_gateway_client::RagGatewayClient;
-use rag_proto::v1::{DocumentInput, IngestRequest, QueryRequest};
+use rag_proto::v1::{DocumentInput, HealthCheckRequest, IngestRequest, QueryRequest};
 use serde::Deserialize;
 
 #[derive(Parser, Debug)]
@@ -112,6 +112,15 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to connect to rag-gateway at {}", args.addr))?;
 
+    let health = client
+        .health_check(HealthCheckRequest {})
+        .await?
+        .into_inner();
+    println!(
+        "Connected to rag-gateway (ml_backend={}, llm_backend={})",
+        health.ml_backend, health.llm_backend
+    );
+
     if args.ingest {
         println!("Ingesting {} documents into rag-gateway...", corpus.len());
         let ingest_start = Instant::now();
@@ -184,15 +193,15 @@ async fn main() -> Result<()> {
     println!("Running semantic cache cold vs. warm comparison...");
     let cache_cmp = evaluate_semantic_cache(&mut client, &eval_queries, args.top_k).await?;
 
-    let report = render_markdown_report(
-        &args.dataset,
-        corpus.len(),
-        eval_queries.len(),
-        args.top_k,
-        &summaries,
-        &cache_cmp,
-        &eval_queries,
-    );
+    let meta = ReportMeta {
+        dataset_path: &args.dataset,
+        num_docs: corpus.len(),
+        num_queries: eval_queries.len(),
+        top_k: args.top_k,
+        ml_backend: &health.ml_backend,
+        llm_backend: &health.llm_backend,
+    };
+    let report = render_markdown_report(&meta, &summaries, &cache_cmp, &eval_queries);
 
     if let Some(parent) = args.output.parent() {
         fs::create_dir_all(parent)?;
@@ -383,11 +392,17 @@ async fn evaluate_semantic_cache(
     })
 }
 
-fn render_markdown_report(
-    dataset_path: &Path,
+struct ReportMeta<'a> {
+    dataset_path: &'a Path,
     num_docs: usize,
     num_queries: usize,
     top_k: u32,
+    ml_backend: &'a str,
+    llm_backend: &'a str,
+}
+
+fn render_markdown_report(
+    meta: &ReportMeta<'_>,
     summaries: &[ModeSummary],
     cache_cmp: &CacheComparison,
     queries: &[BeirQuery],
@@ -399,8 +414,16 @@ fn render_markdown_report(
     let _ = writeln!(md, "- **Generated:** {now}");
     let _ = writeln!(
         md,
-        "- **Dataset:** `{}` ({num_docs} documents, {num_queries} queries, `top_k={top_k}`)",
-        dataset_path.display()
+        "- **Backends:** ML=`{}` | LLM=`{}`",
+        meta.ml_backend, meta.llm_backend
+    );
+    let _ = writeln!(
+        md,
+        "- **Dataset:** `{}` ({} documents, {} queries, `top_k={}`)",
+        meta.dataset_path.display(),
+        meta.num_docs,
+        meta.num_queries,
+        meta.top_k
     );
     let _ = writeln!(md, "- **Evaluation Protocol:** Cold cache (`bypass_cache=true`) per mode for fair retrieval comparison, followed by a dedicated semantic cache replay benchmark.\n");
 

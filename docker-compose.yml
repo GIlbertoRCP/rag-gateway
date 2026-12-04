@@ -51,13 +51,17 @@ services:
       RATE_LIMIT_REFILL_PER_SEC: ${RATE_LIMIT_REFILL_PER_SEC:-500}
       AUDIT_SAMPLE_RATE: ${AUDIT_SAMPLE_RATE:-0.50}
       AUDIT_STREAM_KEY: rag:audit:stream
+      CANDIDATE_POOL_MULTIPLIER: ${CANDIDATE_POOL_MULTIPLIER:-4}
       RAG_EMBEDDER_BACKEND: ${RAG_EMBEDDER_BACKEND:-mock}
       RAG_RERANKER_BACKEND: ${RAG_RERANKER_BACKEND:-lexical}
+      RAG_RERANKER_MODEL: ${RAG_RERANKER_MODEL:-jina-turbo}
       RAG_LLM_BACKEND: ${RAG_LLM_BACKEND:-mock}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o-mini}
       RUST_LOG: ${RUST_LOG:-info,rag_gateway=info}
+    volumes:
+      - fastembed_cache:/app/.fastembed_cache
     restart: unless-stopped
 
   rag-worker:
@@ -99,3 +103,4 @@ services:
 
 volumes:
   pgdata:
+  fastembed_cache:

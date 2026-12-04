@@ -127,18 +127,30 @@ impl Reranker for LexicalCrossEncoderReranker {
 #[cfg(feature = "onnx")]
 pub struct OnnxCrossEncoderReranker {
     model: std::sync::Arc<std::sync::Mutex<fastembed::TextRerank>>,
+    label: &'static str,
 }
 
 #[cfg(feature = "onnx")]
 impl OnnxCrossEncoderReranker {
-    pub fn new() -> RagResult<Self> {
-        let opts = fastembed::RerankInitOptions::new(fastembed::RerankerModel::BGERerankerBase)
-            .with_show_download_progress(false);
+    pub fn new(model_name: &str) -> RagResult<Self> {
+        let (rerank_model, label) = match model_name.trim().to_ascii_lowercase().as_str() {
+            "bge-base" | "bge" | "bge-reranker-base" => (
+                fastembed::RerankerModel::BGERerankerBase,
+                "onnx-bge-reranker-base",
+            ),
+            _ => (
+                fastembed::RerankerModel::JINARerankerV1TurboEn,
+                "onnx-jina-reranker-v1-turbo-en",
+            ),
+        };
+        let opts =
+            fastembed::RerankInitOptions::new(rerank_model).with_show_download_progress(false);
         let model = fastembed::TextRerank::try_new(opts).map_err(|e| {
             rag_core::RagError::Ml(format!("failed to load ONNX cross-encoder reranker: {e}"))
         })?;
         Ok(Self {
             model: std::sync::Arc::new(std::sync::Mutex::new(model)),
+            label,
         })
     }
 }
@@ -181,6 +193,6 @@ impl Reranker for OnnxCrossEncoderReranker {
     }
 
     fn backend_name(&self) -> &'static str {
-        "onnx-bge-reranker-base"
+        self.label
     }
 }
