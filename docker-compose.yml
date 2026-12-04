@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag_password
+      POSTGRES_DB: rag_gateway
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag_gateway"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis/redis-stack-server:latest
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  rag-gateway:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        ENABLE_ONNX: ${ENABLE_ONNX:-false}
+    image: rag-gateway:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "50051:50051"
+    environment:
+      GATEWAY_BIND_ADDR: 0.0.0.0:50051
+      DATABASE_URL: postgres://rag:rag_password@postgres:5432/rag_gateway
+      REDIS_URL: redis://redis:6379
+      DEFAULT_RETRIEVAL_MODE: ${DEFAULT_RETRIEVAL_MODE:-hybrid_rrf}
+      SEMANTIC_CACHE_THRESHOLD: ${SEMANTIC_CACHE_THRESHOLD:-0.92}
+      SEMANTIC_CACHE_TTL_SECS: ${SEMANTIC_CACHE_TTL_SECS:-3600}
+      RRF_K: ${RRF_K:-60.0}
+      RATE_LIMIT_CAPACITY: ${RATE_LIMIT_CAPACITY:-200}
+      RATE_LIMIT_REFILL_PER_SEC: ${RATE_LIMIT_REFILL_PER_SEC:-100}
+      AUDIT_SAMPLE_RATE: ${AUDIT_SAMPLE_RATE:-0.50}
+      AUDIT_STREAM_KEY: rag:audit:stream
+      RAG_EMBEDDER_BACKEND: ${RAG_EMBEDDER_BACKEND:-mock}
+      RAG_RERANKER_BACKEND: ${RAG_RERANKER_BACKEND:-lexical}
+      RAG_LLM_BACKEND: ${RAG_LLM_BACKEND:-mock}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o-mini}
+      RUST_LOG: ${RUST_LOG:-info,rag_gateway=info}
+    restart: unless-stopped
+
+  rag-worker:
+    image: rag-gateway:local
+    command: ["rag-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rag-gateway:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://rag:rag_password@postgres:5432/rag_gateway
+      REDIS_URL: redis://redis:6379
+      AUDIT_STREAM_KEY: rag:audit:stream
+      AUDIT_CONSUMER_GROUP: rag-auditors
+      AUDIT_CONSUMER_NAME: worker-1
+      RAG_LLM_BACKEND: ${RAG_LLM_BACKEND:-mock}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o-mini}
+      RUST_LOG: ${RUST_LOG:-info,rag_worker=info}
+    restart: unless-stopped
+
+  rag-tools:
+    image: rag-gateway:local
+    profiles: ["tools"]
+    depends_on:
+      - rag-gateway
+    environment:
+      RAG_GATEWAY_ADDR: http://rag-gateway:50051
+      RAG_LLM_BACKEND: ${RAG_LLM_BACKEND:-mock}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o-mini}
+    volumes:
+      - ./eval:/app/eval
+
+volumes:
+  pgdata:

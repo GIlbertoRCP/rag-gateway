@@ -1,0 +1,486 @@
+use rag_core::chunker::TextChunk;
+use rag_core::{
+    AuditResultRecord, RagError, RagResult, RetrievalMode, RetrievedChunk, StageLatenciesMs,
+    TokenUsage,
+};
+use serde_json::Value as JsonValue;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryLogInsert {
+    pub request_id: Uuid,
+    pub client_id: String,
+    pub query_text: String,
+    pub retrieval_mode: RetrievalMode,
+    pub cache_hit: bool,
+    pub cache_similarity: f64,
+    pub top_k: i32,
+    pub retrieved_chunk_ids: Vec<String>,
+    pub cited_chunk_ids: Vec<String>,
+    pub grounding_score: f64,
+    pub latencies: StageLatenciesMs,
+    pub token_usage: TokenUsage,
+    pub sampled_for_audit: bool,
+}
+
+impl PgStore {
+    pub async fn connect(database_url: &str, max_connections: u32) -> RagResult<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .connect(database_url)
+            .await
+            .map_err(|e| RagError::Database(format!("failed to connect to PostgreSQL: {e}")))?;
+        Ok(Self { pool })
+    }
+
+    pub async fn run_migrations(&self) -> RagResult<()> {
+        sqlx::raw_sql(INIT_MIGRATION_SQL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagError::Database(format!("failed to run schema migration: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn ping(&self) -> bool {
+        sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
+    }
+
+    /// Upsert a document and replace its chunks atomically in a single transaction.
+    pub async fn upsert_document_with_chunks(
+        &self,
+        doc_id: &str,
+        title: &str,
+        metadata: &JsonValue,
+        chunks: &[TextChunk],
+        embeddings: &[Vec<f32>],
+    ) -> RagResult<usize> {
+        if chunks.len() != embeddings.len() {
+            return Err(RagError::InvalidArgument(
+                "chunks and embeddings length mismatch".to_string(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RagError::Database(format!("begin tx failed: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO documents (doc_id, title, metadata, updated_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (doc_id) DO UPDATE
+             SET title = EXCLUDED.title,
+                 metadata = EXCLUDED.metadata,
+                 updated_at = NOW()",
+        )
+        .bind(doc_id)
+        .bind(title)
+        .bind(metadata)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagError::Database(format!("upsert document failed: {e}")))?;
+
+        sqlx::query("DELETE FROM chunks WHERE doc_id = $1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("clear existing chunks failed: {e}")))?;
+
+        for (chunk, emb) in chunks.iter().zip(embeddings.iter()) {
+            let vec_literal = vector_to_pg_literal(emb);
+            sqlx::query(
+                "INSERT INTO chunks (id, doc_id, chunk_index, content, char_start, char_end, embedding)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector)",
+            )
+            .bind(&chunk.chunk_id)
+            .bind(&chunk.doc_id)
+            .bind(chunk.chunk_index as i32)
+            .bind(&chunk.content)
+            .bind(chunk.char_start as i32)
+            .bind(chunk.char_end as i32)
+            .bind(vec_literal)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("insert chunk '{}' failed: {e}", chunk.chunk_id)))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| RagError::Database(format!("commit tx failed: {e}")))?;
+
+        Ok(chunks.len())
+    }
+
+    /// BM25-style PostgreSQL full-text search using GIN-indexed tsvector and length-normalized ts_rank_cd.
+    pub async fn search_bm25(&self, query: &str, top_k: usize) -> RagResult<Vec<RetrievedChunk>> {
+        let tsquery = build_or_tsquery(query);
+        if tsquery.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let rows = sqlx::query(
+            "SELECT
+                c.id,
+                c.doc_id,
+                d.title AS doc_title,
+                c.chunk_index,
+                c.content,
+                c.char_start,
+                c.char_end,
+                ts_rank_cd(c.content_tsv, to_tsquery('english', $1), 32)::double precision AS bm25_score
+             FROM chunks c
+             JOIN documents d ON d.doc_id = c.doc_id
+             WHERE c.content_tsv @@ to_tsquery('english', $1)
+             ORDER BY bm25_score DESC, c.id ASC
+             LIMIT $2",
+        )
+        .bind(&tsquery)
+        .bind(top_k as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("bm25 search failed: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let bm25: f64 = r.get("bm25_score");
+                RetrievedChunk {
+                    chunk_id: r.get("id"),
+                    doc_id: r.get("doc_id"),
+                    doc_title: r.get("doc_title"),
+                    chunk_index: r.get::<i32, _>("chunk_index") as u32,
+                    content: r.get("content"),
+                    char_start: r.get::<i32, _>("char_start") as u32,
+                    char_end: r.get::<i32, _>("char_end") as u32,
+                    score: bm25,
+                    bm25_score: bm25,
+                    dense_score: 0.0,
+                    rerank_score: 0.0,
+                }
+            })
+            .collect())
+    }
+
+    /// Dense HNSW cosine-similarity search via pgvector `<=>` operator.
+    pub async fn search_dense(
+        &self,
+        embedding: &[f32],
+        top_k: usize,
+    ) -> RagResult<Vec<RetrievedChunk>> {
+        let vec_literal = vector_to_pg_literal(embedding);
+
+        let rows = sqlx::query(
+            "SELECT
+                c.id,
+                c.doc_id,
+                d.title AS doc_title,
+                c.chunk_index,
+                c.content,
+                c.char_start,
+                c.char_end,
+                (1.0 - (c.embedding <=> $1::vector))::double precision AS dense_score
+             FROM chunks c
+             JOIN documents d ON d.doc_id = c.doc_id
+             ORDER BY c.embedding <=> $1::vector ASC, c.id ASC
+             LIMIT $2",
+        )
+        .bind(&vec_literal)
+        .bind(top_k as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("dense search failed: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let dense: f64 = r.get("dense_score");
+                RetrievedChunk {
+                    chunk_id: r.get("id"),
+                    doc_id: r.get("doc_id"),
+                    doc_title: r.get("doc_title"),
+                    chunk_index: r.get::<i32, _>("chunk_index") as u32,
+                    content: r.get("content"),
+                    char_start: r.get::<i32, _>("char_start") as u32,
+                    char_end: r.get::<i32, _>("char_end") as u32,
+                    score: dense,
+                    bm25_score: 0.0,
+                    dense_score: dense,
+                    rerank_score: 0.0,
+                }
+            })
+            .collect())
+    }
+
+    /// Single-query SQL Reciprocal Rank Fusion (RRF) combining BM25 FTS and pgvector HNSW dense search.
+    pub async fn search_hybrid_rrf(
+        &self,
+        query: &str,
+        embedding: &[f32],
+        candidate_pool: usize,
+        top_k: usize,
+        rrf_k: f64,
+    ) -> RagResult<Vec<RetrievedChunk>> {
+        let tsquery = build_or_tsquery(query);
+        if tsquery.is_empty() {
+            return self.search_dense(embedding, top_k).await;
+        }
+        let vec_literal = vector_to_pg_literal(embedding);
+        let pool_limit = candidate_pool.max(top_k) as i64;
+
+        let rows = sqlx::query(
+            "WITH bm25_ranked AS (
+                SELECT
+                    id,
+                    ROW_NUMBER() OVER (
+                        ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', $1), 32) DESC, id ASC
+                    ) AS r_bm25,
+                    ts_rank_cd(content_tsv, to_tsquery('english', $1), 32)::double precision AS bm25_score
+                FROM chunks
+                WHERE content_tsv @@ to_tsquery('english', $1)
+                ORDER BY bm25_score DESC, id ASC
+                LIMIT $3
+            ),
+            dense_ranked AS (
+                SELECT
+                    id,
+                    ROW_NUMBER() OVER (
+                        ORDER BY embedding <=> $2::vector ASC, id ASC
+                    ) AS r_dense,
+                    (1.0 - (embedding <=> $2::vector))::double precision AS dense_score
+                FROM chunks
+                ORDER BY embedding <=> $2::vector ASC, id ASC
+                LIMIT $3
+            ),
+            fused AS (
+                SELECT
+                    COALESCE(b.id, d.id) AS id,
+                    (COALESCE(1.0 / ($4::double precision + b.r_bm25), 0.0)
+                     + COALESCE(1.0 / ($4::double precision + d.r_dense), 0.0))::double precision AS rrf_score,
+                    COALESCE(b.bm25_score, 0.0)::double precision AS bm25_score,
+                    COALESCE(d.dense_score, 0.0)::double precision AS dense_score
+                FROM bm25_ranked b
+                FULL OUTER JOIN dense_ranked d ON b.id = d.id
+            )
+            SELECT
+                c.id,
+                c.doc_id,
+                d.title AS doc_title,
+                c.chunk_index,
+                c.content,
+                c.char_start,
+                c.char_end,
+                f.rrf_score,
+                f.bm25_score,
+                f.dense_score
+            FROM fused f
+            JOIN chunks c ON c.id = f.id
+            JOIN documents d ON d.doc_id = c.doc_id
+            ORDER BY f.rrf_score DESC, c.id ASC
+            LIMIT $5",
+        )
+        .bind(&tsquery)
+        .bind(&vec_literal)
+        .bind(pool_limit)
+        .bind(rrf_k)
+        .bind(top_k as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("hybrid_rrf search failed: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| RetrievedChunk {
+                chunk_id: r.get("id"),
+                doc_id: r.get("doc_id"),
+                doc_title: r.get("doc_title"),
+                chunk_index: r.get::<i32, _>("chunk_index") as u32,
+                content: r.get("content"),
+                char_start: r.get::<i32, _>("char_start") as u32,
+                char_end: r.get::<i32, _>("char_end") as u32,
+                score: r.get("rrf_score"),
+                bm25_score: r.get("bm25_score"),
+                dense_score: r.get("dense_score"),
+                rerank_score: 0.0,
+            })
+            .collect())
+    }
+
+    pub async fn insert_query_log(&self, log: &QueryLogInsert) -> RagResult<()> {
+        sqlx::query(
+            "INSERT INTO query_logs (
+                request_id, client_id, query_text, retrieval_mode, cache_hit, cache_similarity,
+                top_k, retrieved_chunk_ids, cited_chunk_ids, grounding_score,
+                embed_ms, cache_ms, retrieve_ms, rerank_ms, generate_ms, total_ms,
+                prompt_tokens, completion_tokens, estimated_cost_usd, sampled_for_audit
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10,
+                $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20
+             )",
+        )
+        .bind(log.request_id)
+        .bind(&log.client_id)
+        .bind(&log.query_text)
+        .bind(log.retrieval_mode.as_str())
+        .bind(log.cache_hit)
+        .bind(log.cache_similarity)
+        .bind(log.top_k)
+        .bind(&log.retrieved_chunk_ids)
+        .bind(&log.cited_chunk_ids)
+        .bind(log.grounding_score)
+        .bind(log.latencies.embed_ms)
+        .bind(log.latencies.cache_ms)
+        .bind(log.latencies.retrieve_ms)
+        .bind(log.latencies.rerank_ms)
+        .bind(log.latencies.generate_ms)
+        .bind(log.latencies.total_ms)
+        .bind(log.token_usage.prompt_tokens as i32)
+        .bind(log.token_usage.completion_tokens as i32)
+        .bind(log.token_usage.estimated_cost_usd)
+        .bind(log.sampled_for_audit)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("insert query_log failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn insert_audit_result(&self, rec: &AuditResultRecord) -> RagResult<()> {
+        sqlx::query(
+            "INSERT INTO audit_results (
+                audit_id, request_id, retrieval_mode, faithfulness_score,
+                citation_coverage_score, unsupported_claims, total_claims,
+                auditor_backend, rationale
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(rec.audit_id)
+        .bind(rec.request_id)
+        .bind(rec.retrieval_mode.as_str())
+        .bind(rec.faithfulness_score)
+        .bind(rec.citation_coverage_score)
+        .bind(rec.unsupported_claims)
+        .bind(rec.total_claims)
+        .bind(&rec.auditor_backend)
+        .bind(&rec.rationale)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("insert audit_result failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn count_audit_results(&self) -> RagResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM audit_results")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| RagError::Database(format!("count audit_results failed: {e}")))?;
+        Ok(row.get("cnt"))
+    }
+}
+
+pub fn vector_to_pg_literal(vec: &[f32]) -> String {
+    let mut out = String::with_capacity(vec.len() * 10 + 2);
+    out.push('[');
+    for (i, val) in vec.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(out, "{val:.6}");
+    }
+    out.push(']');
+    out
+}
+
+/// Converts a natural-language query into a syntax-safe PostgreSQL OR-based tsquery string
+/// (matching BM25-style partial overlap while avoiding strict-AND zero-hit failures).
+pub fn build_or_tsquery(query: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut terms = Vec::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.len() < 2 || is_fts_stopword(&lower) {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            terms.push(lower);
+        }
+    }
+    terms.join(" | ")
+}
+
+fn is_fts_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "but"
+            | "what"
+            | "how"
+            | "why"
+            | "when"
+            | "where"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "into"
+            | "about"
+            | "your"
+            | "our"
+            | "their"
+            | "they"
+            | "them"
+            | "its"
+            | "which"
+            | "who"
+            | "whom"
+            | "been"
+            | "being"
+            | "also"
+            | "than"
+            | "then"
+            | "there"
+            | "here"
+            | "very"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vector_literal_formatting() {
+        assert_eq!(vector_to_pg_literal(&[0.5, -1.25]), "[0.500000,-1.250000]");
+    }
+
+    #[test]
+    fn test_build_or_tsquery_sanitizes_punctuation() {
+        let q = build_or_tsquery("How does pgvector's HNSW index compare to BM25? (2025!)");
+        assert_eq!(q, "pgvector | hnsw | index | compare | to | bm25 | 2025");
+    }
+}

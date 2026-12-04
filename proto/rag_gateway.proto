@@ -1,0 +1,148 @@
+syntax = "proto3";
+
+package rag.gateway.v1;
+
+service RagGateway {
+  // Multi-strategy retrieval + grounded generation with Redis semantic caching.
+  rpc Query(QueryRequest) returns (QueryResponse);
+
+  // Ingest one or more documents: chunk, embed, and index in PostgreSQL (pgvector + tsvector).
+  rpc Ingest(IngestRequest) returns (IngestResponse);
+
+  // Return live gateway metrics: cache hit rate, token savings, and per-stage latency percentiles.
+  rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
+
+  // Lightweight readiness check verifying Postgres and Redis connectivity.
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+}
+
+enum RetrievalMode {
+  RETRIEVAL_MODE_UNSPECIFIED = 0;
+  RETRIEVAL_MODE_BM25 = 1;
+  RETRIEVAL_MODE_DENSE = 2;
+  RETRIEVAL_MODE_HYBRID_RRF = 3;
+  RETRIEVAL_MODE_HYBRID_RERANK = 4;
+}
+
+message QueryRequest {
+  string query = 1;
+  // Optional: may also be overridden via gRPC metadata header `x-retrieval-mode`.
+  RetrievalMode retrieval_mode = 2;
+  // Number of chunks returned to the generator (default: 5).
+  uint32 top_k = 3;
+  // Bypass semantic cache lookup when true (useful for benchmarking).
+  bool bypass_cache = 4;
+  // Optional client/session tag for rate-limiting and audit logs.
+  string client_id = 5;
+}
+
+message RetrievedChunk {
+  string chunk_id = 1;
+  string doc_id = 2;
+  string doc_title = 3;
+  uint32 chunk_index = 4;
+  string content = 5;
+  uint32 char_start = 6;
+  uint32 char_end = 7;
+  double score = 8;
+  double bm25_score = 9;
+  double dense_score = 10;
+  double rerank_score = 11;
+}
+
+message Citation {
+  string chunk_id = 1;
+  string doc_id = 2;
+  string doc_title = 3;
+  uint32 char_start = 4;
+  uint32 char_end = 5;
+  string snippet = 6;
+}
+
+message StageLatenciesMs {
+  double embed_ms = 1;
+  double cache_ms = 2;
+  double retrieve_ms = 3;
+  double rerank_ms = 4;
+  double generate_ms = 5;
+  double total_ms = 6;
+}
+
+message TokenUsage {
+  uint32 prompt_tokens = 1;
+  uint32 completion_tokens = 2;
+  double estimated_cost_usd = 3;
+}
+
+message QueryResponse {
+  string request_id = 1;
+  string answer = 2;
+  RetrievalMode retrieval_mode_used = 3;
+  bool cache_hit = 4;
+  double cache_similarity = 5;
+  repeated RetrievedChunk retrieved_chunks = 6;
+  repeated Citation citations = 7;
+  double citation_grounding_score = 8;
+  repeated string invalid_citations = 9;
+  StageLatenciesMs latencies = 10;
+  TokenUsage token_usage = 11;
+  bool sampled_for_audit = 12;
+}
+
+message DocumentInput {
+  string doc_id = 1;
+  string title = 2;
+  string content = 3;
+  map<string, string> metadata = 4;
+}
+
+message IngestRequest {
+  repeated DocumentInput documents = 1;
+  // Chunk size in characters (default: 800).
+  uint32 chunk_size = 2;
+  // Chunk overlap in characters (default: 120).
+  uint32 chunk_overlap = 3;
+}
+
+message IngestResponse {
+  uint32 documents_ingested = 1;
+  uint32 chunks_indexed = 2;
+  double elapsed_ms = 3;
+}
+
+message GetMetricsRequest {}
+
+message LatencyPercentiles {
+  double p50_ms = 1;
+  double p95_ms = 2;
+  double p99_ms = 3;
+  uint64 count = 4;
+}
+
+message GetMetricsResponse {
+  uint64 total_requests = 1;
+  uint64 cache_hits = 2;
+  uint64 cache_misses = 3;
+  double cache_hit_rate = 4;
+  uint64 rate_limited_requests = 5;
+  uint64 total_prompt_tokens = 6;
+  uint64 total_completion_tokens = 7;
+  uint64 estimated_tokens_saved = 8;
+  double estimated_cost_saved_usd = 9;
+  LatencyPercentiles embed_latency = 10;
+  LatencyPercentiles cache_latency = 11;
+  LatencyPercentiles retrieve_latency = 12;
+  LatencyPercentiles rerank_latency = 13;
+  LatencyPercentiles generate_latency = 14;
+  LatencyPercentiles total_latency = 15;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool healthy = 1;
+  bool postgres_ok = 2;
+  bool redis_ok = 3;
+  string ml_backend = 4;
+  string llm_backend = 5;
+}

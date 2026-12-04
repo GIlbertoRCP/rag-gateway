@@ -1,0 +1,12 @@
+[package]
+name = "rag-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hdrhistogram.workspace = true
+rag-proto = { path = "../rag-proto" }
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

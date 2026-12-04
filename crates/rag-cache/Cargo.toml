@@ -1,0 +1,11 @@
+[package]
+name = "rag-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rag-core = { path = "../rag-core" }
+redis.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true

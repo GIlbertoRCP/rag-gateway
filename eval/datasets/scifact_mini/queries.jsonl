@@ -1,0 +1,15 @@
+{"_id": "q-01", "text": "How does Reciprocal Rank Fusion combine BM25 and dense vector rankings without score normalization?"}
+{"_id": "q-02", "text": "Which pgvector HNSW build parameters control the recall and memory trade-off for cosine distance?"}
+{"_id": "q-03", "text": "How does Redis Stack semantic caching cut repeated query latency under 20ms?"}
+{"_id": "q-04", "text": "How do Redis Streams XREADGROUP consumer groups decouple async faithfulness auditing?"}
+{"_id": "q-05", "text": "When do cross-encoder rerankers fail to justify their tail latency and compute overhead?"}
+{"_id": "q-06", "text": "How does strict citation verification prevent silent hallucinations with chunk IDs?"}
+{"_id": "q-07", "text": "How does token-bucket rate limiting return RESOURCE_EXHAUSTED to stop noisy-neighbor saturation?"}
+{"_id": "q-08", "text": "How does vLLM PagedAttention eliminate contiguous KV-cache memory fragmentation?"}
+{"_id": "q-09", "text": "How does FlashAttention-2 use GPU SRAM tiling to avoid materializing the attention matrix in HBM?"}
+{"_id": "q-10", "text": "Why run ONNX Runtime BGE-small embeddings in-process inside a Rust gRPC service?"}
+{"_id": "q-11", "text": "How does ts_rank_cd with a GIN tsvector index handle rare acronyms and error codes?"}
+{"_id": "q-12", "text": "Why do HDR histograms catch tail latency regressions that mean latency hides?"}
+{"_id": "q-13", "text": "What role does AMPK activation play in metformin lowering hepatic glucose production?"}
+{"_id": "q-14", "text": "Why are BRCA1 mutated tumors sensitive to PARP inhibitors like olaparib?"}
+{"_id": "q-15", "text": "How does FcRn pH-dependent endosomal recycling extend IgG monoclonal antibody half-life?"}

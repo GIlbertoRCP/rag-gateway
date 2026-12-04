@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rag-proto",
+    "crates/rag-core",
+    "crates/rag-ml",
+    "crates/rag-store",
+    "crates/rag-cache",
+    "crates/rag-gateway",
+    "crates/rag-worker",
+    "crates/rag-cli",
+    "crates/rag-eval",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+hdrhistogram = "7.5"
+prost = "0.13"
+rand = "0.8"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "streams"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "macros"] }
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tonic = "0.12"
+tonic-build = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }

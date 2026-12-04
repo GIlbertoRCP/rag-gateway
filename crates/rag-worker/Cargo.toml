@@ -1,0 +1,19 @@
+[package]
+name = "rag-worker"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rag-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+rag-cache = { path = "../rag-cache" }
+rag-core = { path = "../rag-core" }
+rag-ml = { path = "../rag-ml" }
+rag-store = { path = "../rag-store" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

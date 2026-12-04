@@ -1,0 +1,544 @@
+#![allow(clippy::result_large_err)]
+
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use rag_cache::RedisBackend;
+use rag_core::chunker::chunk_document;
+use rag_core::citation::verify_citations;
+use rag_core::{
+    AuditEvent, CachedAnswer, GatewayConfig, MetricsRegistry, RetrievalMode, StageLatenciesMs,
+    TokenBucketLimiter, TokenUsage,
+};
+use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
+use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
+use rag_proto::v1::{
+    GetMetricsRequest, GetMetricsResponse, HealthCheckRequest, HealthCheckResponse, IngestRequest,
+    IngestResponse, QueryRequest, QueryResponse,
+};
+use rag_store::{PgStore, QueryLogInsert};
+use rand::Rng;
+use tonic::transport::Server;
+use tonic::{Request, Response, Status};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+struct GatewayService {
+    cfg: GatewayConfig,
+    store: PgStore,
+    cache: RedisBackend,
+    embedder: Arc<dyn Embedder>,
+    reranker: Arc<dyn Reranker>,
+    llm: Arc<dyn LlmGenerator>,
+    limiter: TokenBucketLimiter,
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl GatewayService {
+    fn resolve_mode(&self, req: &Request<QueryRequest>) -> Result<RetrievalMode, Status> {
+        // Header `x-retrieval-mode` takes precedence when explicitly supplied.
+        if let Some(raw_hdr) = req.metadata().get("x-retrieval-mode") {
+            let hdr_str = raw_hdr.to_str().map_err(|_| {
+                Status::invalid_argument("x-retrieval-mode header is not valid ASCII")
+            })?;
+            return RetrievalMode::from_str(hdr_str).map_err(Status::invalid_argument);
+        }
+        if let Some(mode) = RetrievalMode::from_proto(req.get_ref().retrieval_mode) {
+            return Ok(mode);
+        }
+        Ok(self.cfg.default_retrieval_mode)
+    }
+
+    fn resolve_client_id(&self, req: &Request<QueryRequest>) -> String {
+        if let Some(hdr) = req.metadata().get("x-api-key") {
+            if let Ok(val) = hdr.to_str() {
+                if !val.trim().is_empty() {
+                    return val.trim().to_string();
+                }
+            }
+        }
+        let body_id = req.get_ref().client_id.trim();
+        if !body_id.is_empty() {
+            body_id.to_string()
+        } else {
+            "anonymous".to_string()
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl RagGateway for GatewayService {
+    async fn query(
+        &self,
+        request: Request<QueryRequest>,
+    ) -> Result<Response<QueryResponse>, Status> {
+        let total_start = Instant::now();
+        let request_id = Uuid::new_v4();
+        let client_id = self.resolve_client_id(&request);
+
+        if !self.limiter.allow(&client_id) {
+            self.metrics.record_rate_limited();
+            tracing::warn!(%request_id, %client_id, "Request rejected by token-bucket rate limiter");
+            return Err(Status::resource_exhausted(format!(
+                "rate limit exceeded for client '{client_id}'"
+            )));
+        }
+
+        let mode = self.resolve_mode(&request)?;
+        let body = request.into_inner();
+        let query_text = body.query.trim().to_string();
+        if query_text.is_empty() {
+            return Err(Status::invalid_argument("query must not be empty"));
+        }
+        let top_k = if body.top_k == 0 {
+            5usize
+        } else {
+            (body.top_k as usize).clamp(1, 50)
+        };
+
+        let mut latencies = StageLatenciesMs::default();
+
+        // Stage 1: Embed query (needed for semantic cache and dense/hybrid retrieval).
+        let embed_start = Instant::now();
+        let query_embedding = self
+            .embedder
+            .embed_query(&query_text)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        latencies.embed_ms = elapsed_ms(embed_start);
+
+        // Stage 2: Redis Stack Semantic Cache Lookup (unless bypassed).
+        if !body.bypass_cache {
+            let cache_start = Instant::now();
+            match self
+                .cache
+                .lookup_semantic_cache(&query_embedding, mode)
+                .await
+            {
+                Ok(Some(hit)) => {
+                    latencies.cache_ms = elapsed_ms(cache_start);
+                    latencies.total_ms = elapsed_ms(total_start);
+
+                    let saved_tokens = u64::from(hit.answer.original_prompt_tokens)
+                        + u64::from(hit.answer.original_completion_tokens);
+                    let saved_cost = hit.answer.original_cost_usd;
+
+                    self.metrics.record_query(
+                        true,
+                        &latencies,
+                        &TokenUsage::default(),
+                        saved_tokens,
+                        saved_cost,
+                    );
+
+                    let retrieved_ids: Vec<String> = hit
+                        .answer
+                        .retrieved_chunks
+                        .iter()
+                        .map(|c| c.chunk_id.clone())
+                        .collect();
+                    let cited_ids: Vec<String> = hit
+                        .answer
+                        .citations
+                        .iter()
+                        .map(|c| c.chunk_id.clone())
+                        .collect();
+
+                    let log_entry = QueryLogInsert {
+                        request_id,
+                        client_id: client_id.clone(),
+                        query_text: query_text.clone(),
+                        retrieval_mode: mode,
+                        cache_hit: true,
+                        cache_similarity: hit.similarity,
+                        top_k: top_k as i32,
+                        retrieved_chunk_ids: retrieved_ids,
+                        cited_chunk_ids: cited_ids,
+                        grounding_score: hit.answer.citation_grounding_score,
+                        latencies: latencies.clone(),
+                        token_usage: TokenUsage::default(),
+                        sampled_for_audit: false,
+                    };
+
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = store.insert_query_log(&log_entry).await {
+                            tracing::error!(%request_id, "Failed to persist cache-hit query log: {e}");
+                        }
+                    });
+
+                    tracing::info!(
+                        %request_id,
+                        %client_id,
+                        mode = %mode,
+                        cache_hit = true,
+                        similarity = hit.similarity,
+                        total_ms = latencies.total_ms,
+                        "Served query from Redis semantic cache"
+                    );
+
+                    return Ok(Response::new(QueryResponse {
+                        request_id: request_id.to_string(),
+                        answer: hit.answer.answer,
+                        retrieval_mode_used: mode.to_proto() as i32,
+                        cache_hit: true,
+                        cache_similarity: hit.similarity,
+                        retrieved_chunks: hit
+                            .answer
+                            .retrieved_chunks
+                            .iter()
+                            .map(|c| c.to_proto())
+                            .collect(),
+                        citations: hit.answer.citations.iter().map(|c| c.to_proto()).collect(),
+                        citation_grounding_score: hit.answer.citation_grounding_score,
+                        invalid_citations: hit.answer.invalid_citations,
+                        latencies: Some(latencies.to_proto()),
+                        token_usage: Some(TokenUsage::default().to_proto()),
+                        sampled_for_audit: false,
+                    }));
+                }
+                Ok(None) => {
+                    latencies.cache_ms = elapsed_ms(cache_start);
+                }
+                Err(e) => {
+                    latencies.cache_ms = elapsed_ms(cache_start);
+                    tracing::warn!(%request_id, "Semantic cache lookup failed; continuing on cache miss: {e}");
+                }
+            }
+        }
+
+        // Stage 3: Multi-strategy PostgreSQL retrieval.
+        let retrieve_start = Instant::now();
+        let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(20);
+        let mut chunks = match mode {
+            RetrievalMode::Bm25 => self.store.search_bm25(&query_text, top_k).await,
+            RetrievalMode::Dense => self.store.search_dense(&query_embedding, top_k).await,
+            RetrievalMode::HybridRrf => {
+                self.store
+                    .search_hybrid_rrf(
+                        &query_text,
+                        &query_embedding,
+                        candidate_pool,
+                        top_k,
+                        self.cfg.rrf_k,
+                    )
+                    .await
+            }
+            RetrievalMode::HybridRerank => {
+                self.store
+                    .search_hybrid_rrf(
+                        &query_text,
+                        &query_embedding,
+                        candidate_pool,
+                        candidate_pool,
+                        self.cfg.rrf_k,
+                    )
+                    .await
+            }
+        }
+        .map_err(|e| Status::internal(e.to_string()))?;
+        latencies.retrieve_ms = elapsed_ms(retrieve_start);
+
+        // Stage 4: Optional cross-encoder reranking.
+        if mode == RetrievalMode::HybridRerank && !chunks.is_empty() {
+            let rerank_start = Instant::now();
+            chunks = self
+                .reranker
+                .rerank(&query_text, chunks, top_k)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            latencies.rerank_ms = elapsed_ms(rerank_start);
+        }
+
+        // Stage 5: Grounded generation + strict citation verification.
+        let gen_start = Instant::now();
+        let generation = self
+            .llm
+            .generate_grounded(&query_text, &chunks)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        latencies.generate_ms = elapsed_ms(gen_start);
+
+        let grounding = verify_citations(&generation.answer, &chunks);
+        latencies.total_ms = elapsed_ms(total_start);
+
+        self.metrics
+            .record_query(false, &latencies, &generation.token_usage, 0, 0.0);
+
+        let sampled_for_audit =
+            !chunks.is_empty() && rand::thread_rng().gen_bool(self.cfg.audit_sample_rate);
+
+        let cached_payload = CachedAnswer {
+            answer: generation.answer.clone(),
+            retrieved_chunks: chunks.clone(),
+            citations: grounding.citations.clone(),
+            citation_grounding_score: grounding.grounding_score,
+            invalid_citations: grounding.invalid_citations.clone(),
+            original_prompt_tokens: generation.token_usage.prompt_tokens,
+            original_completion_tokens: generation.token_usage.completion_tokens,
+            original_cost_usd: generation.token_usage.estimated_cost_usd,
+        };
+
+        let retrieved_ids: Vec<String> = chunks.iter().map(|c| c.chunk_id.clone()).collect();
+        let cited_ids: Vec<String> = grounding
+            .citations
+            .iter()
+            .map(|c| c.chunk_id.clone())
+            .collect();
+
+        let log_entry = QueryLogInsert {
+            request_id,
+            client_id: client_id.clone(),
+            query_text: query_text.clone(),
+            retrieval_mode: mode,
+            cache_hit: false,
+            cache_similarity: 0.0,
+            top_k: top_k as i32,
+            retrieved_chunk_ids: retrieved_ids,
+            cited_chunk_ids: cited_ids.clone(),
+            grounding_score: grounding.grounding_score,
+            latencies: latencies.clone(),
+            token_usage: generation.token_usage.clone(),
+            sampled_for_audit,
+        };
+
+        // Store cache entry synchronously only if not bypassing cache, so subsequent near-duplicate
+        // requests immediately benefit; persist Postgres log -> then enqueue audit stream in background
+        // (preserving the audit_results -> query_logs foreign key constraint).
+        if !body.bypass_cache {
+            if let Err(e) = self
+                .cache
+                .store_semantic_cache(&query_text, &query_embedding, mode, &cached_payload)
+                .await
+            {
+                tracing::warn!(%request_id, "Failed to populate semantic cache: {e}");
+            }
+        }
+
+        let audit_event = sampled_for_audit.then(|| AuditEvent {
+            request_id,
+            query: query_text.clone(),
+            retrieval_mode: mode,
+            answer: generation.answer.clone(),
+            retrieved_chunks: chunks.clone(),
+            cited_chunk_ids: cited_ids,
+        });
+
+        let store = self.store.clone();
+        let cache = self.cache.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.insert_query_log(&log_entry).await {
+                tracing::error!(%request_id, "Failed to insert query_log: {e}");
+                return;
+            }
+            if let Some(event) = audit_event {
+                if let Err(e) = cache.publish_audit_event(&event).await {
+                    tracing::error!(%request_id, "Failed to publish audit event to Redis Stream: {e}");
+                }
+            }
+        });
+
+        tracing::info!(
+            %request_id,
+            %client_id,
+            mode = %mode,
+            cache_hit = false,
+            grounding_score = grounding.grounding_score,
+            total_ms = latencies.total_ms,
+            sampled_for_audit,
+            "Completed RAG query"
+        );
+
+        Ok(Response::new(QueryResponse {
+            request_id: request_id.to_string(),
+            answer: generation.answer,
+            retrieval_mode_used: mode.to_proto() as i32,
+            cache_hit: false,
+            cache_similarity: 0.0,
+            retrieved_chunks: chunks.iter().map(|c| c.to_proto()).collect(),
+            citations: grounding.citations.iter().map(|c| c.to_proto()).collect(),
+            citation_grounding_score: grounding.grounding_score,
+            invalid_citations: grounding.invalid_citations,
+            latencies: Some(latencies.to_proto()),
+            token_usage: Some(generation.token_usage.to_proto()),
+            sampled_for_audit,
+        }))
+    }
+
+    async fn ingest(
+        &self,
+        request: Request<IngestRequest>,
+    ) -> Result<Response<IngestResponse>, Status> {
+        let start = Instant::now();
+        let req = request.into_inner();
+        let chunk_size = if req.chunk_size == 0 {
+            800usize
+        } else {
+            req.chunk_size as usize
+        };
+        let chunk_overlap = if req.chunk_overlap == 0 {
+            120usize
+        } else {
+            req.chunk_overlap as usize
+        };
+
+        let mut docs_ingested = 0u32;
+        let mut chunks_indexed = 0u32;
+
+        for doc in req.documents {
+            let doc_id = doc.doc_id.trim();
+            if doc_id.is_empty() || doc.content.trim().is_empty() {
+                continue;
+            }
+            let chunks = chunk_document(doc_id, &doc.content, chunk_size, chunk_overlap);
+            if chunks.is_empty() {
+                continue;
+            }
+            let texts: Vec<String> = chunks
+                .iter()
+                .map(|c| format!("{}\n{}", doc.title, c.content))
+                .collect();
+            let embeddings = self
+                .embedder
+                .embed_batch(&texts)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            let metadata = serde_json::to_value(&doc.metadata).unwrap_or(serde_json::json!({}));
+            let inserted = self
+                .store
+                .upsert_document_with_chunks(doc_id, &doc.title, &metadata, &chunks, &embeddings)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            docs_ingested += 1;
+            chunks_indexed += inserted as u32;
+        }
+
+        let elapsed = elapsed_ms(start);
+        tracing::info!(
+            docs_ingested,
+            chunks_indexed,
+            elapsed_ms = elapsed,
+            "Completed document ingestion"
+        );
+
+        Ok(Response::new(IngestResponse {
+            documents_ingested: docs_ingested,
+            chunks_indexed,
+            elapsed_ms: elapsed,
+        }))
+    }
+
+    async fn get_metrics(
+        &self,
+        _request: Request<GetMetricsRequest>,
+    ) -> Result<Response<GetMetricsResponse>, Status> {
+        Ok(Response::new(self.metrics.snapshot().to_proto()))
+    }
+
+    async fn health_check(
+        &self,
+        _request: Request<HealthCheckRequest>,
+    ) -> Result<Response<HealthCheckResponse>, Status> {
+        let postgres_ok = self.store.ping().await;
+        let redis_ok = self.cache.ping().await;
+        Ok(Response::new(HealthCheckResponse {
+            healthy: postgres_ok && redis_ok,
+            postgres_ok,
+            redis_ok,
+            ml_backend: format!(
+                "{}+{}",
+                self.embedder.backend_name(),
+                self.reranker.backend_name()
+            ),
+            llm_backend: self.llm.backend_name().to_string(),
+        }))
+    }
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+
+    let cfg = GatewayConfig::from_env();
+    let addr: SocketAddr = cfg.bind_addr.parse()?;
+
+    tracing::info!(
+        bind_addr = %addr,
+        default_mode = %cfg.default_retrieval_mode,
+        cache_threshold = cfg.semantic_cache_threshold,
+        audit_sample_rate = cfg.audit_sample_rate,
+        "Starting rag-gateway gRPC server"
+    );
+
+    let store = PgStore::connect(&cfg.database_url, 32).await?;
+    store.run_migrations().await?;
+
+    let cache = RedisBackend::connect(
+        &cfg.redis_url,
+        cfg.semantic_cache_threshold,
+        cfg.semantic_cache_ttl_secs,
+        cfg.audit_stream_key.clone(),
+    )
+    .await?;
+    cache.ensure_semantic_index().await?;
+
+    let embedder = build_embedder(&cfg)?;
+    let reranker = build_reranker(&cfg)?;
+    let llm = build_llm(&cfg)?;
+
+    let service = GatewayService {
+        limiter: TokenBucketLimiter::new(cfg.rate_limit_capacity, cfg.rate_limit_refill_per_sec),
+        metrics: Arc::new(MetricsRegistry::new()),
+        cfg,
+        store,
+        cache,
+        embedder,
+        reranker,
+        llm,
+    };
+
+    tracing::info!(%addr, "rag-gateway listening for gRPC traffic");
+
+    Server::builder()
+        .add_service(RagGatewayServer::new(service))
+        .serve_with_shutdown(addr, shutdown_signal())
+        .await?;
+
+    tracing::info!("rag-gateway shut down cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

@@ -1,0 +1,101 @@
+use std::env;
+use std::str::FromStr;
+
+use crate::types::RetrievalMode;
+
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub bind_addr: String,
+    pub database_url: String,
+    pub redis_url: String,
+    pub default_retrieval_mode: RetrievalMode,
+    pub semantic_cache_threshold: f64,
+    pub semantic_cache_ttl_secs: u64,
+    pub rrf_k: f64,
+    pub candidate_pool_multiplier: usize,
+    pub rate_limit_capacity: f64,
+    pub rate_limit_refill_per_sec: f64,
+    pub audit_sample_rate: f64,
+    pub audit_stream_key: String,
+    pub audit_consumer_group: String,
+    pub audit_consumer_name: String,
+    pub embedder_backend: String,
+    pub reranker_backend: String,
+    pub llm_backend: String,
+    pub llm_base_url: String,
+    pub llm_api_key: String,
+    pub llm_model: String,
+    pub llm_prompt_cost_per_1m: f64,
+    pub llm_completion_cost_per_1m: f64,
+    pub embedding_base_url: String,
+    pub embedding_api_key: String,
+    pub embedding_model: String,
+}
+
+impl GatewayConfig {
+    pub fn from_env() -> Self {
+        Self {
+            bind_addr: env_str("GATEWAY_BIND_ADDR", "0.0.0.0:50051"),
+            database_url: env_str(
+                "DATABASE_URL",
+                "postgres://rag:rag_password@localhost:5432/rag_gateway",
+            ),
+            redis_url: env_str("REDIS_URL", "redis://localhost:6379"),
+            default_retrieval_mode: env::var("DEFAULT_RETRIEVAL_MODE")
+                .ok()
+                .and_then(|v| RetrievalMode::from_str(&v).ok())
+                .unwrap_or(RetrievalMode::HybridRrf),
+            semantic_cache_threshold: env_f64("SEMANTIC_CACHE_THRESHOLD", 0.92),
+            semantic_cache_ttl_secs: env_u64("SEMANTIC_CACHE_TTL_SECS", 3600),
+            rrf_k: env_f64("RRF_K", 60.0),
+            candidate_pool_multiplier: env_usize("CANDIDATE_POOL_MULTIPLIER", 4),
+            rate_limit_capacity: env_f64("RATE_LIMIT_CAPACITY", 100.0),
+            rate_limit_refill_per_sec: env_f64("RATE_LIMIT_REFILL_PER_SEC", 50.0),
+            audit_sample_rate: env_f64("AUDIT_SAMPLE_RATE", 0.25).clamp(0.0, 1.0),
+            audit_stream_key: env_str("AUDIT_STREAM_KEY", "rag:audit:stream"),
+            audit_consumer_group: env_str("AUDIT_CONSUMER_GROUP", "rag-auditors"),
+            audit_consumer_name: env_str("AUDIT_CONSUMER_NAME", "worker-1"),
+            embedder_backend: env_str("RAG_EMBEDDER_BACKEND", "mock"),
+            reranker_backend: env_str("RAG_RERANKER_BACKEND", "lexical"),
+            llm_backend: env_str("RAG_LLM_BACKEND", "mock"),
+            llm_base_url: env_str("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+            llm_api_key: env_str("LLM_API_KEY", ""),
+            llm_model: env_str("LLM_MODEL", "openai/gpt-4o-mini"),
+            llm_prompt_cost_per_1m: env_f64("LLM_PROMPT_COST_PER_1M", 0.15),
+            llm_completion_cost_per_1m: env_f64("LLM_COMPLETION_COST_PER_1M", 0.60),
+            embedding_base_url: env_str("EMBEDDING_BASE_URL", "https://api.openai.com/v1"),
+            embedding_api_key: env_str("EMBEDDING_API_KEY", ""),
+            embedding_model: env_str("EMBEDDING_MODEL", "text-embedding-3-small"),
+        }
+    }
+
+    pub fn estimate_llm_cost_usd(&self, prompt_tokens: u32, completion_tokens: u32) -> f64 {
+        (f64::from(prompt_tokens) / 1_000_000.0) * self.llm_prompt_cost_per_1m
+            + (f64::from(completion_tokens) / 1_000_000.0) * self.llm_completion_cost_per_1m
+    }
+}
+
+fn env_str(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_f64(key: &str, default: f64) -> f64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+}

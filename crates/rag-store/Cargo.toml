@@ -1,0 +1,10 @@
+[package]
+name = "rag-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rag-core = { path = "../rag-core" }
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true

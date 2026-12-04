@@ -1,0 +1,19 @@
+[package]
+name = "rag-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ragctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hdrhistogram.workspace = true
+rag-core = { path = "../rag-core" }
+rag-proto = { path = "../rag-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tonic.workspace = true

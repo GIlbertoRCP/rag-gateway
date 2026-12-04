@@ -1,0 +1,17 @@
+[package]
+name = "rag-ml"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+onnx = ["dep:fastembed"]
+
+[dependencies]
+async-trait.workspace = true
+fastembed = { version = "4", optional = true }
+rag-core = { path = "../rag-core" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

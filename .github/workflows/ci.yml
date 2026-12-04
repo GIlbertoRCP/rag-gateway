@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag_password
+          POSTGRES_DB: rag_gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag_gateway"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis/redis-stack-server:latest
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Integration smoke test (Gateway + Worker + Eval)
+        env:
+          DATABASE_URL: postgres://rag:rag_password@127.0.0.1:5432/rag_gateway
+          REDIS_URL: redis://127.0.0.1:6379
+          GATEWAY_BIND_ADDR: 127.0.0.1:50051
+          AUDIT_SAMPLE_RATE: "1.0"
+          RAG_EMBEDDER_BACKEND: mock
+          RAG_RERANKER_BACKEND: lexical
+          RAG_LLM_BACKEND: mock
+        run: |
+          ./target/release/rag-gateway &
+          GW_PID=$!
+          ./target/release/rag-worker &
+          WK_PID=$!
+          sleep 3
+          ./target/release/ragctl --addr http://127.0.0.1:50051 health
+          ./target/release/rag-eval --addr http://127.0.0.1:50051 \
+            --dataset eval/datasets/scifact_mini \
+            --output eval/reports/benchmark_report.md
+          ./target/release/ragctl --addr http://127.0.0.1:50051 metrics
+          ./target/release/ragctl --addr http://127.0.0.1:50051 bench \
+            --mode hybrid_rrf --concurrency 8 --requests 80 --repeat-ratio 0.6
+          kill $GW_PID $WK_PID || true
