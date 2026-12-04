@@ -2,4 +2,8 @@
 **/*.rs.bk
 .env
 eval/reports/*.tmp
+eval/datasets/scifact/
+eval/datasets/nfcorpus/
+eval/datasets/fiqa/
+eval/datasets/*.zip
 .fastembed_cache/

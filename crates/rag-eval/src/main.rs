@@ -42,8 +42,12 @@ struct Args {
     top_k: u32,
 
     /// Ingest the dataset corpus before running evaluation
-    #[arg(long, default_value_t = true)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     ingest: bool,
+
+    /// Optional cap on number of qrel-backed queries to evaluate (0 = all)
+    #[arg(long, default_value_t = 0)]
+    max_queries: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,7 +114,9 @@ async fn main() -> Result<()> {
 
     if args.ingest {
         println!("Ingesting {} documents into rag-gateway...", corpus.len());
-        for chunk in corpus.chunks(20) {
+        let ingest_start = Instant::now();
+        let mut done = 0usize;
+        for chunk in corpus.chunks(50) {
             let docs = chunk
                 .iter()
                 .map(|d| DocumentInput {
@@ -127,18 +133,39 @@ async fn main() -> Result<()> {
                     chunk_overlap: 120,
                 })
                 .await?;
+            done += chunk.len();
+            if done.is_multiple_of(500) || done == corpus.len() {
+                println!(
+                    "  ingested {done}/{} docs ({:.1}s elapsed)",
+                    corpus.len(),
+                    ingest_start.elapsed().as_secs_f64()
+                );
+            }
         }
     }
+
+    let eval_queries: Vec<BeirQuery> = queries
+        .into_iter()
+        .filter(|q| qrels.get(&q.id).is_some_and(|s| !s.is_empty()))
+        .take(if args.max_queries == 0 {
+            usize::MAX
+        } else {
+            args.max_queries
+        })
+        .collect();
 
     let mut summaries = Vec::new();
 
     for mode in RetrievalMode::all() {
-        println!("Evaluating retrieval mode: {mode}...");
+        println!(
+            "Evaluating retrieval mode: {mode} ({} queries)...",
+            eval_queries.len()
+        );
         let summary = evaluate_mode(
             &mut client,
             auditor.as_ref(),
             mode,
-            &queries,
+            &eval_queries,
             &qrels,
             args.top_k,
         )
@@ -155,16 +182,16 @@ async fn main() -> Result<()> {
     }
 
     println!("Running semantic cache cold vs. warm comparison...");
-    let cache_cmp = evaluate_semantic_cache(&mut client, &queries, args.top_k).await?;
+    let cache_cmp = evaluate_semantic_cache(&mut client, &eval_queries, args.top_k).await?;
 
     let report = render_markdown_report(
         &args.dataset,
         corpus.len(),
-        queries.len(),
+        eval_queries.len(),
         args.top_k,
         &summaries,
         &cache_cmp,
-        &queries,
+        &eval_queries,
     );
 
     if let Some(parent) = args.output.parent() {
@@ -477,15 +504,34 @@ fn render_markdown_report(
             );
         }
 
-        let _ = writeln!(md, "\n### Per-Query Divergence Highlights\n");
-        let _ = writeln!(md, "| Query ID | Query | `bm25` R@5 | `dense` R@5 | `hybrid_rrf` R@5 | `hybrid_rerank` R@5 |");
-        let _ = writeln!(md, "|----------|-------|-----------:|------------:|-----------------:|--------------------:|");
-        for q in queries {
-            let b = bm25.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
-            let d = dense.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
-            let r = rrf.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
-            let rr = rerank.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
-            let short_q: String = q.text.chars().take(64).collect();
+        let _ = writeln!(
+            md,
+            "\n### Per-Query Divergence Highlights (Top 20 Most Divergent Queries)\n"
+        );
+        let _ = writeln!(
+            md,
+            "| Query ID | Query | `bm25` R@5 | `dense` R@5 | `hybrid_rrf` R@5 | `hybrid_rerank` R@5 |"
+        );
+        let _ = writeln!(
+            md,
+            "|----------|-------|-----------:|------------:|-----------------:|--------------------:|"
+        );
+        let mut ranked_divergence: Vec<(&BeirQuery, f64, f64, f64, f64, f64)> = queries
+            .iter()
+            .map(|q| {
+                let b = bm25.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
+                let d = dense.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
+                let r = rrf.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
+                let rr = rerank.per_query_recall.get(&q.id).copied().unwrap_or(0.0);
+                let min_v = b.min(d).min(r).min(rr);
+                let max_v = b.max(d).max(r).max(rr);
+                (q, max_v - min_v, b, d, r, rr)
+            })
+            .collect();
+        ranked_divergence
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (q, _spread, b, d, r, rr) in ranked_divergence.into_iter().take(20) {
+            let short_q: String = q.text.replace('|', "/").chars().take(68).collect();
             let _ = writeln!(
                 md,
                 "| `{}` | {} | {:.2} | {:.2} | {:.2} | {:.2} |",

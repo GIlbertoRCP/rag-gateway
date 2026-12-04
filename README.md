@@ -107,19 +107,25 @@ docker compose run --rm rag-tools ragctl bench \
   --repeat-ratio 0.6
 ```
 
-### Sample Measured Results (Docker Compose, Offline Infrastructure Mode)
-Measured against live containerized PostgreSQL 16 (`pgvector` HNSW + `tsvector` GIN) and Redis Stack (`RediSearch` HNSW + Streams):
+### Sample Measured Results — Official BEIR SciFact (5,183 Abstracts, 300 Test Queries)
+Reproducible via `./eval/download_beir.sh scifact` and `rag-eval --dataset eval/datasets/scifact --output eval/reports/beir_scifact_report.md` against containerized PostgreSQL 16 (`pgvector` HNSW + `tsvector` GIN) and Redis Stack (`RediSearch` HNSW + Streams):
 
-- **Load Benchmark (`ragctl bench --mode hybrid_rrf --concurrency 16 --requests 300`):**
-  - **Throughput:** `5,957.6 req/s` (`0` errors)
-  - **Semantic Cache Hit Rate:** `91.7%` (`275/300`)
-  - **Latency (HDR Histogram):** `p50 = 1.31 ms` | `p95 = 7.24 ms` | `p99 = 18.86 ms`
-- **Cold vs. Warm Semantic Cache (`rag-eval`):**
-  - Cold p95 `2.49 ms` -> Warm p95 `0.54 ms` (**4.63x faster**, `0` Postgres/LLM hits on warm traffic)
-- **Async Faithfulness Auditor (`rag-worker`):**
-  - `43/43` sampled requests consumed via Redis Streams `XREADGROUP`, scored (`avg_faithfulness = 0.912`, `avg_citation_coverage = 1.000`), and persisted to Postgres `audit_results` off the user's critical path.
+| Mode | Recall@5 | MRR@10 | Faithfulness | Citation Grounding | p50 (ms) | p95 (ms) | Est. Cost / 1k |
+|------|---------:|-------:|-------------:|-------------------:|---------:|---------:|---------------:|
+| `bm25` | 0.444 | 0.320 | 0.932 | 0.998 | 49.60 | 148.35 | $0.1767 |
+| `dense` | 0.432 | 0.353 | 0.936 | 1.000 | 38.94 | 51.23 | $0.1590 |
+| `hybrid_rrf` | 0.492 | 0.404 | 0.937 | 1.000 | 53.47 | 80.83 | $0.1703 |
+| `hybrid_rerank` | **0.561** | **0.500** | **0.937** | 0.999 | 51.39 | 90.17 | $0.1672 |
 
-Full auto-generated report: [`eval/reports/benchmark_report.md`](eval/reports/benchmark_report.md).
+**Key Empirical Takeaways:**
+- **Dense-Only Regressed vs. BM25 on Biomedical Jargon:** `dense` Recall@5 (`0.432`) trailed `bm25` (`0.444`, `-0.012`) on exact-acronym/gene queries, despite being faster at p95 (`51.23 ms` vs `148.35 ms`).
+- **Single-Query SQL Hybrid RRF Beat Both:** `hybrid_rrf` gained **+4.8 pts Recall@5** (`0.492`) and **+8.4 pts MRR@10** (`0.404`) over `bm25` in one PostgreSQL CTE round-trip (`80.83 ms` p95).
+- **Reranking Justified Its Overhead:** `hybrid_rerank` added only `+9.34 ms` p95 latency over `hybrid_rrf` while lifting Recall@5 by **+6.9 pts** (`0.561`) and MRR@10 by **+9.6 pts** (`0.500`).
+- **High-Concurrency gRPC Load Test (`ragctl bench --mode hybrid_rerank --concurrency 16 --requests 300`, 5,183-doc SciFact corpus):**
+  - **Cold cache (0% hit rate):** `138.5 req/s`, `p50 = 108.73 ms`, `p95 = 183.29 ms`, `p99 = 218.24 ms` (`0` errors)
+  - **Warm Redis Stack semantic cache (100% hit rate):** **`12,260.7 req/s`** (**88.5x throughput**), `p50 = 1.05 ms`, **`p95 = 2.14 ms`** (**85.6x faster**), `p99 = 2.81 ms` (`0` errors)
+
+Full auto-generated BEIR SciFact report (including top-20 per-query divergence table): [`eval/reports/beir_scifact_report.md`](eval/reports/beir_scifact_report.md).
 
 ---
 
