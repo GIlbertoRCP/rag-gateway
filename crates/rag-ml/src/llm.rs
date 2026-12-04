@@ -31,6 +31,23 @@ pub trait LlmGenerator: Send + Sync {
         chunks: &[RetrievedChunk],
     ) -> RagResult<GenerationOutput>;
 
+    async fn generate_grounded_stream(
+        &self,
+        query: &str,
+        chunks: &[RetrievedChunk],
+        tx: tokio::sync::mpsc::Sender<String>,
+    ) -> RagResult<GenerationOutput> {
+        let out = self.generate_grounded(query, chunks).await?;
+        let words: Vec<&str> = out.answer.split_inclusive(' ').collect();
+        for piece in words.chunks(4) {
+            let delta = piece.concat();
+            if tx.send(delta).await.is_err() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     async fn audit_faithfulness(
         &self,
         query: &str,
@@ -244,7 +261,32 @@ pub struct OpenAiCompatGenerator {
 struct ChatRequest<'a> {
     model: &'a str,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
     messages: Vec<ChatMessage<'a>>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    choices: Vec<StreamChoice>,
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    delta: StreamDelta,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta {
+    content: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -310,6 +352,8 @@ impl OpenAiCompatGenerator {
         let mut req = self.client.post(&url).json(&ChatRequest {
             model: &self.model,
             temperature: 0.0,
+            stream: None,
+            stream_options: None,
             messages: vec![
                 ChatMessage {
                     role: "system",
@@ -384,6 +428,117 @@ impl LlmGenerator for OpenAiCompatGenerator {
 
         Ok(GenerationOutput {
             answer,
+            token_usage: TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                estimated_cost_usd,
+            },
+        })
+    }
+
+    async fn generate_grounded_stream(
+        &self,
+        query: &str,
+        chunks: &[RetrievedChunk],
+        tx: tokio::sync::mpsc::Sender<String>,
+    ) -> RagResult<GenerationOutput> {
+        let context = chunks
+            .iter()
+            .map(|c| format!("[{}] ({}): {}", c.chunk_id, c.doc_title, c.content))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let system = "You are a strict citation-grounded RAG engine. Answer ONLY using the provided \
+                      context chunks. Every factual sentence MUST end with an exact inline citation \
+                      using the bracketed chunk ID, e.g. [doc1#c0]. If the context lacks the answer, \
+                      say so explicitly without fabricating claims or citations.";
+        let user = format!("Question: {query}\n\nContext:\n{context}");
+        let url = format!("{}/chat/completions", self.base_url);
+
+        let mut req = self.client.post(&url).json(&ChatRequest {
+            model: &self.model,
+            temperature: 0.0,
+            stream: Some(true),
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system.to_string(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user,
+                },
+            ],
+        });
+        if !self.api_key.is_empty() {
+            req = req.bearer_auth(&self.api_key);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| RagError::Llm(format!("streaming LLM API request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RagError::Llm(format!("LLM API returned {status}: {body}")));
+        }
+
+        let mut full_answer = String::new();
+        let mut buffer = String::new();
+        let mut prompt_tokens = 0u32;
+        let mut completion_tokens = 0u32;
+
+        while let Some(bytes) = resp
+            .chunk()
+            .await
+            .map_err(|e| RagError::Llm(format!("LLM stream read error: {e}")))?
+        {
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim().to_string();
+                buffer.drain(..=pos);
+
+                let Some(payload) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_str::<StreamChunk>(payload) {
+                    if let Some(usage) = parsed.usage {
+                        if let Some(pt) = usage.prompt_tokens {
+                            prompt_tokens = pt;
+                        }
+                        if let Some(ct) = usage.completion_tokens {
+                            completion_tokens = ct;
+                        }
+                    }
+                    if let Some(content) = parsed
+                        .choices
+                        .into_iter()
+                        .next()
+                        .and_then(|c| c.delta.content)
+                    {
+                        if !content.is_empty() {
+                            full_answer.push_str(&content);
+                            if tx.send(content).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let estimated_cost_usd = (f64::from(prompt_tokens) / 1_000_000.0) * self.prompt_cost_per_1m
+            + (f64::from(completion_tokens) / 1_000_000.0) * self.completion_cost_per_1m;
+
+        Ok(GenerationOutput {
+            answer: full_answer,
             token_usage: TokenUsage {
                 prompt_tokens,
                 completion_tokens,

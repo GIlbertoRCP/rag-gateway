@@ -158,6 +158,8 @@ pub struct StageLatenciesMs {
     pub rerank_ms: f64,
     pub generate_ms: f64,
     pub total_ms: f64,
+    #[serde(default)]
+    pub ttft_ms: f64,
 }
 
 impl StageLatenciesMs {
@@ -169,6 +171,7 @@ impl StageLatenciesMs {
             rerank_ms: self.rerank_ms,
             generate_ms: self.generate_ms,
             total_ms: self.total_ms,
+            ttft_ms: self.ttft_ms,
         }
     }
 }

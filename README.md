@@ -70,32 +70,39 @@ docker compose run --rm rag-tools ragctl health
 # 3. Ingest the included BEIR-format corpus
 docker compose run --rm rag-tools ragctl ingest --file eval/datasets/scifact_mini/corpus.jsonl
 
-# 4. Query across retrieval strategies (body flag or `x-retrieval-mode` gRPC header)
-docker compose run --rm rag-tools ragctl query \
-  "How does Reciprocal Rank Fusion combine BM25 and dense vector rankings?" \
-  --mode hybrid_rrf --header-mode
+# 4. Query across retrieval strategies (body flag, `x-retrieval-mode` header, or `--stream` for HTTP/2 server streaming + TTFT)
+docker compose run --rm --no-deps rag-tools ragctl query \
+  "Does vitamin D deficiency increase the risk of developing multiple sclerosis?" \
+  --mode hybrid_adaptive --stream
 
-# 5. Re-run a near-duplicate query to observe a Redis Stack semantic cache hit
-docker compose run --rm rag-tools ragctl query \
-  "How does Reciprocal Rank Fusion merge BM25 and dense embeddings?" \
-  --mode hybrid_rrf
+# 5. Re-run a paraphrased query to observe a Redis Stack semantic cache hit (<15ms TTFT)
+docker compose run --rm --no-deps rag-tools ragctl query \
+  "Is low vitamin D associated with a higher likelihood of multiple sclerosis?" \
+  --mode hybrid_adaptive --stream
 
-# 6. Inspect live cache hit rate, token savings, and per-stage p50/p95/p99 latencies
-docker compose run --rm rag-tools ragctl metrics
+# 6. Inspect live cache hit rate, adaptive rerank gate rate, token savings, and per-stage + TTFT p50/p95/p99 latencies
+docker compose run --rm --no-deps rag-tools ragctl metrics
 ```
 
 ---
 
 ## Empirical Benchmark Suite (`rag-eval`) & Load Testing (`ragctl bench`)
 
-### Run the 4-Mode Empirical Audit
-Evaluates `bm25`, `dense`, `hybrid_rrf`, and `hybrid_rerank` on any BEIR-format dataset (`corpus.jsonl`, `queries.jsonl`, `qrels/test.tsv`) and writes `eval/reports/benchmark_report.md`:
+### Run the 5-Mode Empirical Audit & Semantic Cache Threshold Sweep
+Evaluates `bm25`, `dense`, `hybrid_rrf`, `hybrid_rerank`, and `hybrid_adaptive` on any BEIR-format dataset (`corpus.jsonl`, `queries.jsonl`, `qrels/test.tsv`):
 
 ```bash
-docker compose run --rm rag-tools rag-eval \
+docker compose run --rm --no-deps rag-tools rag-eval \
   --addr http://rag-gateway:50051 \
-  --dataset eval/datasets/scifact_mini \
-  --output eval/reports/benchmark_report.md
+  --dataset eval/datasets/scifact \
+  --output eval/reports/beir_scifact_adaptive_report.md
+
+# Sweep semantic cache thresholds (0.82–0.98) on paraphrase vs. hard-negative pairs:
+docker compose run --rm --no-deps rag-tools rag-eval \
+  --addr http://rag-gateway:50051 \
+  --cache-sweep eval/datasets/cache_pairs.jsonl \
+  --sweep-label polarity-guarded \
+  --output eval/reports/semantic_cache_sweep_guarded.md
 ```
 
 ### Run High-Concurrency gRPC Load Test

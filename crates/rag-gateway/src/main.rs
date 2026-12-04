@@ -15,18 +15,22 @@ use rag_core::{
     RetrievalMode, StageLatenciesMs, TokenBucketLimiter, TokenUsage,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
+use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
 use rag_proto::v1::{
-    GetMetricsRequest, GetMetricsResponse, HealthCheckRequest, HealthCheckResponse, IngestRequest,
-    IngestResponse, QueryRequest, QueryResponse,
+    FinalSummary, GetMetricsRequest, GetMetricsResponse, HealthCheckRequest, HealthCheckResponse,
+    IngestRequest, IngestResponse, QueryRequest, QueryResponse, QueryStreamEvent,
+    RetrievalMetadata, TokenDelta,
 };
 use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
 use rand::Rng;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+#[derive(Clone)]
 struct GatewayService {
     cfg: GatewayConfig,
     store: PgStore,
@@ -34,7 +38,7 @@ struct GatewayService {
     embedder: Arc<dyn Embedder>,
     reranker: Arc<dyn Reranker>,
     llm: Arc<dyn LlmGenerator>,
-    limiter: TokenBucketLimiter,
+    limiter: Arc<TokenBucketLimiter>,
     metrics: Arc<MetricsRegistry>,
 }
 
@@ -425,6 +429,372 @@ impl RagGateway for GatewayService {
         }))
     }
 
+    type QueryStreamStream = ReceiverStream<Result<QueryStreamEvent, Status>>;
+
+    async fn query_stream(
+        &self,
+        request: Request<QueryRequest>,
+    ) -> Result<Response<Self::QueryStreamStream>, Status> {
+        let total_start = Instant::now();
+        let request_id = Uuid::new_v4();
+        let client_id = self.resolve_client_id(&request);
+
+        if !self.limiter.allow(&client_id) {
+            self.metrics.record_rate_limited();
+            return Err(Status::resource_exhausted(format!(
+                "rate limit exceeded for client '{client_id}'"
+            )));
+        }
+
+        let mode = self.resolve_mode(&request)?;
+        let body = request.into_inner();
+        let query_text = body.query.trim().to_string();
+        if query_text.is_empty() {
+            return Err(Status::invalid_argument("query must not be empty"));
+        }
+        let top_k = if body.top_k == 0 {
+            5usize
+        } else {
+            (body.top_k as usize).clamp(1, 50)
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<QueryStreamEvent, Status>>(32);
+        let svc = self.clone();
+
+        tokio::spawn(async move {
+            let mut latencies = StageLatenciesMs::default();
+
+            // Stage 1: Embed query
+            let embed_start = Instant::now();
+            let query_embedding = match svc.embedder.embed_query(&query_text).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    return;
+                }
+            };
+            latencies.embed_ms = elapsed_ms(embed_start);
+
+            // Stage 2: Semantic cache check (+ polarity guard)
+            let threshold_override = (body.cache_threshold_override > 0.0
+                && body.cache_threshold_override <= 1.0)
+                .then_some(body.cache_threshold_override);
+
+            if !body.bypass_cache {
+                let cache_start = Instant::now();
+                if let Ok(Some(hit)) = svc
+                    .cache
+                    .lookup_semantic_cache(&query_embedding, mode, threshold_override)
+                    .await
+                {
+                    let guard_rejected = if svc.cfg.semantic_cache_polarity_guard {
+                        check_semantic_cache_safety(&query_text, &hit.cached_query).err()
+                    } else {
+                        None
+                    };
+                    if guard_rejected.is_none() {
+                        latencies.cache_ms = elapsed_ms(cache_start);
+
+                        let _ = tx
+                            .send(Ok(QueryStreamEvent {
+                                event: Some(StreamEventKind::Metadata(RetrievalMetadata {
+                                    request_id: request_id.to_string(),
+                                    retrieval_mode_used: mode.to_proto() as i32,
+                                    cache_hit: true,
+                                    cache_similarity: hit.similarity,
+                                    reranker_triggered: hit.answer.reranker_triggered,
+                                    retrieved_chunks: hit
+                                        .answer
+                                        .retrieved_chunks
+                                        .iter()
+                                        .map(|c| c.to_proto())
+                                        .collect(),
+                                    retrieve_phase_ms: elapsed_ms(total_start),
+                                })),
+                            }))
+                            .await;
+
+                        latencies.ttft_ms = elapsed_ms(total_start);
+                        let _ = tx
+                            .send(Ok(QueryStreamEvent {
+                                event: Some(StreamEventKind::Delta(TokenDelta {
+                                    text: hit.answer.answer.clone(),
+                                    seq: 0,
+                                })),
+                            }))
+                            .await;
+
+                        latencies.total_ms = elapsed_ms(total_start);
+                        let saved_tokens = u64::from(hit.answer.original_prompt_tokens)
+                            + u64::from(hit.answer.original_completion_tokens);
+                        svc.metrics.record_query(
+                            true,
+                            &latencies,
+                            &TokenUsage::default(),
+                            saved_tokens,
+                            hit.answer.original_cost_usd,
+                        );
+
+                        let _ = tx
+                            .send(Ok(QueryStreamEvent {
+                                event: Some(StreamEventKind::Summary(FinalSummary {
+                                    request_id: request_id.to_string(),
+                                    citations: hit
+                                        .answer
+                                        .citations
+                                        .iter()
+                                        .map(|c| c.to_proto())
+                                        .collect(),
+                                    citation_grounding_score: hit.answer.citation_grounding_score,
+                                    invalid_citations: hit.answer.invalid_citations,
+                                    latencies: Some(latencies.to_proto()),
+                                    token_usage: Some(TokenUsage::default().to_proto()),
+                                    sampled_for_audit: false,
+                                })),
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+                latencies.cache_ms = elapsed_ms(cache_start);
+            }
+
+            // Stage 3: Retrieval + optional/adaptive reranking
+            let retrieve_start = Instant::now();
+            let candidate_pool = (top_k * svc.cfg.candidate_pool_multiplier).max(15);
+            let chunks_res = match mode {
+                RetrievalMode::Bm25 => svc.store.search_bm25(&query_text, top_k).await,
+                RetrievalMode::Dense => svc.store.search_dense(&query_embedding, top_k).await,
+                RetrievalMode::HybridRrf => {
+                    svc.store
+                        .search_hybrid_rrf(
+                            &query_text,
+                            &query_embedding,
+                            HybridRrfParams {
+                                candidate_pool,
+                                top_k,
+                                rrf_k: svc.cfg.rrf_k,
+                                bm25_weight: svc.cfg.rrf_bm25_weight,
+                                dense_weight: svc.cfg.rrf_dense_weight,
+                            },
+                        )
+                        .await
+                }
+                RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
+                    svc.store
+                        .search_hybrid_rrf(
+                            &query_text,
+                            &query_embedding,
+                            HybridRrfParams {
+                                candidate_pool,
+                                top_k: candidate_pool,
+                                rrf_k: svc.cfg.rrf_k,
+                                bm25_weight: svc.cfg.rrf_bm25_weight,
+                                dense_weight: svc.cfg.rrf_dense_weight,
+                            },
+                        )
+                        .await
+                }
+            };
+            let mut chunks = match chunks_res {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    return;
+                }
+            };
+            latencies.retrieve_ms = elapsed_ms(retrieve_start);
+
+            let mut reranker_triggered = false;
+            if !chunks.is_empty() {
+                match mode {
+                    RetrievalMode::HybridRerank => {
+                        reranker_triggered = true;
+                        let r0 = Instant::now();
+                        match svc.reranker.rerank(&query_text, chunks, top_k).await {
+                            Ok(c) => chunks = c,
+                            Err(e) => {
+                                let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                                return;
+                            }
+                        }
+                        latencies.rerank_ms = elapsed_ms(r0);
+                    }
+                    RetrievalMode::HybridAdaptive => {
+                        let trigger = should_trigger_adaptive_rerank(
+                            &chunks,
+                            svc.cfg.adaptive_dense_threshold,
+                            svc.cfg.adaptive_margin_threshold,
+                        );
+                        svc.metrics.record_adaptive_decision(trigger);
+                        if trigger {
+                            reranker_triggered = true;
+                            let r0 = Instant::now();
+                            match svc.reranker.rerank(&query_text, chunks, top_k).await {
+                                Ok(c) => chunks = c,
+                                Err(e) => {
+                                    let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                                    return;
+                                }
+                            }
+                            latencies.rerank_ms = elapsed_ms(r0);
+                        } else {
+                            chunks.truncate(top_k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Emit retrieval metadata immediately BEFORE LLM generation begins.
+            if tx
+                .send(Ok(QueryStreamEvent {
+                    event: Some(StreamEventKind::Metadata(RetrievalMetadata {
+                        request_id: request_id.to_string(),
+                        retrieval_mode_used: mode.to_proto() as i32,
+                        cache_hit: false,
+                        cache_similarity: 0.0,
+                        reranker_triggered,
+                        retrieved_chunks: chunks.iter().map(|c| c.to_proto()).collect(),
+                        retrieve_phase_ms: elapsed_ms(total_start),
+                    })),
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            // Stage 4: Stream LLM generation tokens & measure TTFT.
+            let gen_start = Instant::now();
+            let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<String>(32);
+            let llm = Arc::clone(&svc.llm);
+            let q_clone = query_text.clone();
+            let chunks_clone = chunks.clone();
+            let gen_handle = tokio::spawn(async move {
+                llm.generate_grounded_stream(&q_clone, &chunks_clone, delta_tx)
+                    .await
+            });
+
+            let mut seq = 0u32;
+            while let Some(piece) = delta_rx.recv().await {
+                if seq == 0 {
+                    latencies.ttft_ms = elapsed_ms(total_start);
+                }
+                if tx
+                    .send(Ok(QueryStreamEvent {
+                        event: Some(StreamEventKind::Delta(TokenDelta { text: piece, seq })),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                seq += 1;
+            }
+
+            let generation = match gen_handle.await {
+                Ok(Ok(g)) => g,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    return;
+                }
+            };
+            latencies.generate_ms = elapsed_ms(gen_start);
+            if latencies.ttft_ms == 0.0 {
+                latencies.ttft_ms = elapsed_ms(total_start);
+            }
+
+            let grounding = verify_citations(&generation.answer, &chunks);
+            latencies.total_ms = elapsed_ms(total_start);
+
+            svc.metrics
+                .record_query(false, &latencies, &generation.token_usage, 0, 0.0);
+
+            let sampled_for_audit =
+                !chunks.is_empty() && rand::thread_rng().gen_bool(svc.cfg.audit_sample_rate);
+
+            let cached_payload = CachedAnswer {
+                answer: generation.answer.clone(),
+                retrieved_chunks: chunks.clone(),
+                citations: grounding.citations.clone(),
+                citation_grounding_score: grounding.grounding_score,
+                invalid_citations: grounding.invalid_citations.clone(),
+                original_prompt_tokens: generation.token_usage.prompt_tokens,
+                original_completion_tokens: generation.token_usage.completion_tokens,
+                original_cost_usd: generation.token_usage.estimated_cost_usd,
+                reranker_triggered,
+            };
+
+            if !body.bypass_cache && !body.cache_read_only {
+                let _ = svc
+                    .cache
+                    .store_semantic_cache(&query_text, &query_embedding, mode, &cached_payload)
+                    .await;
+            }
+
+            let retrieved_ids: Vec<String> = chunks.iter().map(|c| c.chunk_id.clone()).collect();
+            let cited_ids: Vec<String> = grounding
+                .citations
+                .iter()
+                .map(|c| c.chunk_id.clone())
+                .collect();
+
+            let log_entry = QueryLogInsert {
+                request_id,
+                client_id,
+                query_text: query_text.clone(),
+                retrieval_mode: mode,
+                cache_hit: false,
+                cache_similarity: 0.0,
+                top_k: top_k as i32,
+                retrieved_chunk_ids: retrieved_ids,
+                cited_chunk_ids: cited_ids.clone(),
+                grounding_score: grounding.grounding_score,
+                latencies: latencies.clone(),
+                token_usage: generation.token_usage.clone(),
+                sampled_for_audit,
+            };
+            let audit_event = sampled_for_audit.then_some(AuditEvent {
+                request_id,
+                query: query_text,
+                retrieval_mode: mode,
+                answer: generation.answer,
+                retrieved_chunks: chunks,
+                cited_chunk_ids: cited_ids,
+            });
+            let store = svc.store.clone();
+            let cache = svc.cache.clone();
+            tokio::spawn(async move {
+                if store.insert_query_log(&log_entry).await.is_ok() {
+                    if let Some(ev) = audit_event {
+                        let _ = cache.publish_audit_event(&ev).await;
+                    }
+                }
+            });
+
+            let _ = tx
+                .send(Ok(QueryStreamEvent {
+                    event: Some(StreamEventKind::Summary(FinalSummary {
+                        request_id: request_id.to_string(),
+                        citations: grounding.citations.iter().map(|c| c.to_proto()).collect(),
+                        citation_grounding_score: grounding.grounding_score,
+                        invalid_citations: grounding.invalid_citations,
+                        latencies: Some(latencies.to_proto()),
+                        token_usage: Some(generation.token_usage.to_proto()),
+                        sampled_for_audit,
+                    })),
+                }))
+                .await;
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
     async fn ingest(
         &self,
         request: Request<IngestRequest>,
@@ -558,7 +928,10 @@ async fn main() -> Result<()> {
     let llm = build_llm(&cfg)?;
 
     let service = GatewayService {
-        limiter: TokenBucketLimiter::new(cfg.rate_limit_capacity, cfg.rate_limit_refill_per_sec),
+        limiter: Arc::new(TokenBucketLimiter::new(
+            cfg.rate_limit_capacity,
+            cfg.rate_limit_refill_per_sec,
+        )),
         metrics: Arc::new(MetricsRegistry::new()),
         cfg,
         store,

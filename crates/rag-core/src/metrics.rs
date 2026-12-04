@@ -42,6 +42,7 @@ pub struct MetricsSnapshot {
     pub rerank_latency: LatencySnapshot,
     pub generate_latency: LatencySnapshot,
     pub total_latency: LatencySnapshot,
+    pub ttft_latency: LatencySnapshot,
     pub adaptive_rerank_triggered: u64,
     pub adaptive_rerank_skipped: u64,
 }
@@ -66,6 +67,7 @@ impl MetricsSnapshot {
             total_latency: Some(self.total_latency.to_proto()),
             adaptive_rerank_triggered: self.adaptive_rerank_triggered,
             adaptive_rerank_skipped: self.adaptive_rerank_skipped,
+            ttft_latency: Some(self.ttft_latency.to_proto()),
         }
     }
 }
@@ -77,6 +79,7 @@ struct StageHistograms {
     rerank: Histogram<u64>,
     generate: Histogram<u64>,
     total: Histogram<u64>,
+    ttft: Histogram<u64>,
     cost_saved_usd: f64,
 }
 
@@ -90,6 +93,7 @@ impl StageHistograms {
             rerank: mk(),
             generate: mk(),
             total: mk(),
+            ttft: mk(),
             cost_saved_usd: 0.0,
         }
     }
@@ -174,6 +178,7 @@ impl MetricsRegistry {
         record_ms(&mut h.rerank, latencies.rerank_ms);
         record_ms(&mut h.generate, latencies.generate_ms);
         record_ms(&mut h.total, latencies.total_ms);
+        record_ms(&mut h.ttft, latencies.ttft_ms);
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -204,6 +209,7 @@ impl MetricsRegistry {
             rerank_latency: snap_hist(&h.rerank),
             generate_latency: snap_hist(&h.generate),
             total_latency: snap_hist(&h.total),
+            ttft_latency: snap_hist(&h.ttft),
             adaptive_rerank_triggered: self.adaptive_rerank_triggered.load(Ordering::Relaxed),
             adaptive_rerank_skipped: self.adaptive_rerank_skipped.load(Ordering::Relaxed),
         }
@@ -247,6 +253,7 @@ mod tests {
                 rerank_ms: 12.0,
                 generate_ms: 120.0,
                 total_ms: 145.5,
+                ttft_ms: 28.0,
             },
             &TokenUsage {
                 prompt_tokens: 400,

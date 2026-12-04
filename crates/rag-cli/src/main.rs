@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use hdrhistogram::Histogram;
 use rag_core::RetrievalMode;
+use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_client::RagGatewayClient;
 use rag_proto::v1::{
     DocumentInput, GetMetricsRequest, HealthCheckRequest, IngestRequest, QueryRequest,
@@ -68,6 +69,9 @@ enum Commands {
         header_mode: bool,
         #[arg(long, default_value = "ragctl-user")]
         client_id: String,
+        /// Use server-streaming QueryStream RPC (prints retrieved sources first, then streamed tokens + TTFT)
+        #[arg(long, default_value_t = false)]
+        stream: bool,
     },
 
     /// Display live cache hit rate, token savings, and per-stage latency percentiles
@@ -198,6 +202,7 @@ async fn main() -> Result<()> {
             bypass_cache,
             header_mode,
             client_id,
+            stream,
         } => {
             let parsed_mode = RetrievalMode::from_str(&mode).map_err(anyhow::Error::msg)?;
             let mut req = Request::new(QueryRequest {
@@ -218,6 +223,81 @@ async fn main() -> Result<()> {
                     "x-retrieval-mode",
                     MetadataValue::try_from(parsed_mode.as_str())?,
                 );
+            }
+
+            if stream {
+                let mut stream_resp = client.query_stream(req).await?.into_inner();
+                let mut printed_answer_hdr = false;
+                while let Some(ev) = stream_resp.message().await? {
+                    match ev.event {
+                        Some(StreamEventKind::Metadata(meta)) => {
+                            println!("Request ID   : {}", meta.request_id);
+                            println!("Mode Used    : {:?}", meta.retrieval_mode_used);
+                            println!(
+                                "Cache        : {} (sim={:.4})",
+                                if meta.cache_hit { "HIT" } else { "MISS" },
+                                meta.cache_similarity
+                            );
+                            println!("Reranked     : {}", meta.reranker_triggered);
+                            println!(
+                                "Retrieved    : {} chunk(s) in {:.2} ms",
+                                meta.retrieved_chunks.len(),
+                                meta.retrieve_phase_ms
+                            );
+                        }
+                        Some(StreamEventKind::Delta(delta)) => {
+                            if !printed_answer_hdr {
+                                print!("\nAnswer (streamed):\n");
+                                printed_answer_hdr = true;
+                            }
+                            print!("{}", delta.text);
+                            let _ = std::io::stdout().flush();
+                        }
+                        Some(StreamEventKind::Summary(sum)) => {
+                            println!("\n");
+                            let lat = sum.latencies.unwrap_or_default();
+                            let usage = sum.token_usage.unwrap_or_default();
+                            println!(
+                                "Grounding    : {:.2} ({} valid citations, {} invalid)",
+                                sum.citation_grounding_score,
+                                sum.citations.len(),
+                                sum.invalid_citations.len()
+                            );
+                            println!("Audit Sample : {}", sum.sampled_for_audit);
+                            println!(
+                                "Latencies ms : ttft={:.2} | total={:.2} | embed={:.2} cache={:.2} retrieve={:.2} rerank={:.2} generate={:.2}",
+                                lat.ttft_ms,
+                                lat.total_ms,
+                                lat.embed_ms,
+                                lat.cache_ms,
+                                lat.retrieve_ms,
+                                lat.rerank_ms,
+                                lat.generate_ms
+                            );
+                            println!(
+                                "Tokens/Cost  : prompt={} completion={} est_cost=${:.6}",
+                                usage.prompt_tokens,
+                                usage.completion_tokens,
+                                usage.estimated_cost_usd
+                            );
+                            if !sum.citations.is_empty() {
+                                println!("\nCitations:");
+                                for c in &sum.citations {
+                                    println!(
+                                        "  - [{}] {} (chars {}..{}): \"{}\"",
+                                        c.chunk_id,
+                                        c.doc_title,
+                                        c.char_start,
+                                        c.char_end,
+                                        c.snippet
+                                    );
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                return Ok(());
             }
 
             let resp = client.query(req).await?.into_inner();
@@ -303,6 +383,7 @@ async fn main() -> Result<()> {
                 ("retrieve", m.retrieve_latency),
                 ("rerank", m.rerank_latency),
                 ("generate", m.generate_latency),
+                ("ttft", m.ttft_latency),
                 ("total", m.total_latency),
             ] {
                 let p = p.unwrap_or_default();

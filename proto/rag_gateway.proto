@@ -6,6 +6,9 @@ service RagGateway {
   // Multi-strategy retrieval + grounded generation with Redis semantic caching.
   rpc Query(QueryRequest) returns (QueryResponse);
 
+  // Server-streaming RAG RPC: emits retrieval metadata first, then token deltas, then verified summary.
+  rpc QueryStream(QueryRequest) returns (stream QueryStreamEvent);
+
   // Ingest one or more documents: chunk, embed, and index in PostgreSQL (pgvector + tsvector).
   rpc Ingest(IngestRequest) returns (IngestResponse);
 
@@ -71,6 +74,7 @@ message StageLatenciesMs {
   double rerank_ms = 4;
   double generate_ms = 5;
   double total_ms = 6;
+  double ttft_ms = 7;
 }
 
 message TokenUsage {
@@ -93,6 +97,39 @@ message QueryResponse {
   TokenUsage token_usage = 11;
   bool sampled_for_audit = 12;
   bool reranker_triggered = 13;
+}
+
+message RetrievalMetadata {
+  string request_id = 1;
+  RetrievalMode retrieval_mode_used = 2;
+  bool cache_hit = 3;
+  double cache_similarity = 4;
+  bool reranker_triggered = 5;
+  repeated RetrievedChunk retrieved_chunks = 6;
+  double retrieve_phase_ms = 7;
+}
+
+message TokenDelta {
+  string text = 1;
+  uint32 seq = 2;
+}
+
+message FinalSummary {
+  string request_id = 1;
+  repeated Citation citations = 2;
+  double citation_grounding_score = 3;
+  repeated string invalid_citations = 4;
+  StageLatenciesMs latencies = 5;
+  TokenUsage token_usage = 6;
+  bool sampled_for_audit = 7;
+}
+
+message QueryStreamEvent {
+  oneof event {
+    RetrievalMetadata metadata = 1;
+    TokenDelta delta = 2;
+    FinalSummary summary = 3;
+  }
 }
 
 message DocumentInput {
@@ -143,6 +180,7 @@ message GetMetricsResponse {
   LatencyPercentiles total_latency = 15;
   uint64 adaptive_rerank_triggered = 16;
   uint64 adaptive_rerank_skipped = 17;
+  LatencyPercentiles ttft_latency = 18;
 }
 
 message HealthCheckRequest {}
