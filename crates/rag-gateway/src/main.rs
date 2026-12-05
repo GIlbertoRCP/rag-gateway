@@ -1382,6 +1382,7 @@ async fn serve_prometheus_metrics(
                 body.len()
             );
             let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
         });
     }
 }

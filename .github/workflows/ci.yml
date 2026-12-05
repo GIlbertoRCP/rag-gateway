@@ -66,6 +66,7 @@ jobs:
           DATABASE_URL: postgres://rag:rag_password@127.0.0.1:5432/rag_gateway
           REDIS_URL: redis://127.0.0.1:6379
           GATEWAY_BIND_ADDR: 127.0.0.1:50051
+          METRICS_BIND_ADDR: 127.0.0.1:9090
           AUDIT_SAMPLE_RATE: "1.0"
           RAG_EMBEDDER_BACKEND: mock
           RAG_RERANKER_BACKEND: lexical
@@ -84,3 +85,27 @@ jobs:
           ./target/release/ragctl --addr http://127.0.0.1:50051 bench \
             --mode hybrid_rrf --concurrency 8 --requests 80 --repeat-ratio 0.6
           kill $GW_PID $WK_PID || true
+
+      - name: End-to-End security, multi-tenancy, and lifecycle test suite
+        env:
+          DATABASE_URL: postgres://rag:rag_password@127.0.0.1:5432/rag_gateway
+          REDIS_URL: redis://127.0.0.1:6379
+          GATEWAY_BIND_ADDR: 127.0.0.1:50051
+          METRICS_BIND_ADDR: 127.0.0.1:9090
+          API_KEYS: "sk-acme-e2e:acme-e2e,sk-globex-e2e:globex-e2e,sk-admin-e2e:*"
+          AUDIT_SAMPLE_RATE: "1.0"
+          RAG_EMBEDDER_BACKEND: mock
+          RAG_RERANKER_BACKEND: lexical
+          RAG_LLM_BACKEND: mock
+          RAGCTL: ./target/release/ragctl
+          RAG_GATEWAY_ADDR: http://127.0.0.1:50051
+          METRICS_HOST: 127.0.0.1
+          METRICS_PORT: "9090"
+        run: |
+          ./target/release/rag-gateway &
+          GW_PID=$!
+          ./target/release/rag-worker &
+          WK_PID=$!
+          trap "kill $GW_PID $WK_PID 2>/dev/null || true" EXIT
+          sleep 3
+          bash scripts/e2e_test.sh
