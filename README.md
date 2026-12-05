@@ -153,18 +153,19 @@ Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transf
 
 - **Zero-Shot Transfer Confirmed:** Without retuning a single weight or threshold, `hybrid_adaptive` won **#1 across every retrieval metric on both BEIR domains** (`SciFact`: `0.766` R@5 / `0.699` MRR@10; `NFCorpus`: `0.334` nDCG@10 / `0.334` P@5 / `0.568` MRR@10), automatically adapting its rerank rate from `53.0%` (sharp single-claim SciFact) to `89.8%` (broad multi-doc NFCorpus).
 
-**3rd BEIR Domain Stress Test — BEIR ArguAna Counter-Argument Retrieval (8,674 Docs, 200 Paragraph Queries)** ([`beir_arguana_adaptive_report.md`](eval/reports/beir_arguana_adaptive_report.md)):
+**3rd BEIR Domain — BEIR ArguAna Counter-Argument Retrieval (8,674 Docs, 200 Paragraph Queries)** ([baseline](eval/reports/beir_arguana_adaptive_report.md) -> [query-length-aware dynamic RRF](eval/reports/beir_arguana_dynamic_rrf_report.md)):
 
 | Mode | **nDCG@10** | **Recall@5** | MRR@10 | Rerank % | p50 (ms) | p95 (ms) |
 |------|------------:|-------------:|-------:|---------:|---------:|---------:|
-| `bm25` | 0.031 | 0.060 | 0.021 | 0.0% | **131.71** | **189.18** |
-| **`dense` (`bge-small-en-v1.5`)** | **0.332** | **0.600** | **0.242** | 0.0% | 524.03 | 546.82 |
-| `hybrid_rrf` (weighted `0.25/0.75`) | 0.248 | 0.460 | 0.177 | 0.0% | 409.34 | 487.68 |
-| `hybrid_rerank` (always-on `jina-turbo`) | 0.314 | 0.575 | 0.226 | 100.0% | 1119.23 | 1556.48 |
-| `hybrid_adaptive` (confidence-gated) | 0.256 | 0.475 | 0.182 | 5.5% | 443.90 | 870.91 |
+| `bm25` (16-term FTS cap) | 0.031 | 0.060 | 0.021 | 0.0% | **257.02** | **463.87** |
+| `dense` (`bge-small-en-v1.5`) | 0.332 | 0.600 | 0.242 | 0.0% | 836.10 | 1136.64 |
+| `hybrid_rrf` (static `0.25/0.75`) | 0.248 | 0.460 | 0.177 | 0.0% | 409.34 | 487.68 |
+| `hybrid_rrf` (**dynamic query-length RRF**) | 0.332 | 0.600 | 0.242 | 0.0% | 774.14 | 1016.32 |
+| `hybrid_rerank` (always-on `jina-turbo`) | 0.314 | 0.575 | 0.226 | 100.0% | 2054.14 | 2709.50 |
+| **`hybrid_adaptive` (dynamic RRF + confidence gate)** | **0.336** | **0.610** | **0.243** | **5.5%** | 728.58 | 1705.98 |
 
-- **When NOT to Use Hybrid RRF or Reranking (Core Audit Finding):** On 150-word counter-argument paragraphs, lexical `bm25` collapses (`0.031` nDCG@10), so fusing it into RRF *degrades* `dense` (`0.332 -> 0.248`) and prevents even always-on cross-encoder reranking (`0.314` at `1,556 ms` p95) from beating pure **`dense`** (`0.332` nDCG@10, `0.600` R@5, **2.85x faster**). Warm Redis semantic cache cut p95 by **6.65x** (`558.08 ms -> 83.97 ms`).
-- **Long-Query SQL Optimization (`MAX_FTS_QUERY_TERMS=16`):** Benchmarking ArguAna exposed `2.1s–3.6s` PostgreSQL `ts_rank_cd` slow queries on 100+-term OR queries; capping `build_or_tsquery` to the top 16 longest (highest-specificity) tokens cut `bm25` latency **~18x** down to `131.71 ms` p50 without affecting short queries.
+- **Query-Length-Aware Dynamic RRF (`compute_dynamic_rrf_weights`):** On 150-word counter-argument paragraphs, lexical `bm25` collapses (`0.031` nDCG@10), causing static `0.25/0.75` RRF to drop to `0.248`. Smoothly decaying `bm25_weight` to `0.0` on long queries (`30..60` words) lifted `hybrid_rrf` **`0.248 -> 0.332`** (+33.9% relative) and lifted **`hybrid_adaptive` to #1 across all 3 BEIR domains** (`SciFact`, `NFCorpus`, and `ArguAna`: `0.336` nDCG@10, `0.610` R@5, skipping **94.5%** of reranks at `2.82x` lower p50 than always-on reranking).
+- **Long-Query SQL Optimization (`MAX_FTS_QUERY_TERMS=16`):** Benchmarking ArguAna exposed `2.1s–3.6s` PostgreSQL `ts_rank_cd` slow queries on 100+-term OR queries; capping `build_or_tsquery` to the top 16 longest (highest-specificity) tokens cut `bm25` latency **~18x** without affecting short queries.
 
 **ONNX Runtime Session Pooling vs. CPU Thread Oversubscription Study (`hybrid_rerank`, `concurrency=8`, 16 CPU cores):**
 - Adding an async semaphore-backed `SessionPool<T>` (`crates/rag-ml/src/pool.rs`) and benchmarking `pool=1` vs `pool=2` vs `pool=4` empirically revealed classic ONNX Runtime intra-op thread oversubscription: because `fastembed` spawns full-width `num_cpus` (`16`) threads per session, `pool=2` (`2.3 req/s`, `3.99s` p95) and `pool=4` (`2.2 req/s`, `4.55s` p95) suffered **-26% to -29% retrograde scaling** vs. `pool=1` (`3.1 req/s`, `2.84s` p95). Accordingly, single-node CPU defaults stay at `pool=1` while `ONNX_*_POOL_SIZE` remains configurable for multi-GPU/bounded-thread deployments.

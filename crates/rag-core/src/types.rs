@@ -358,6 +358,31 @@ pub fn should_trigger_adaptive_rerank(
     !high_confidence
 }
 
+/// Computes query-length-aware RRF weights `(bm25_weight, dense_weight)`.
+/// Short/medium queries (`<= 30` alphanumeric words) preserve the configured weights unchanged.
+/// Long paragraph queries (`> 30` words, e.g. BEIR ArguAna) linearly decay `bm25_weight` to `0.0`
+/// by 60 words so noisy lexical overlap does not pollute dense semantic retrieval.
+pub fn compute_dynamic_rrf_weights(
+    query: &str,
+    base_bm25_weight: f64,
+    base_dense_weight: f64,
+) -> (f64, f64) {
+    let word_count = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .count();
+    if word_count <= 30 {
+        return (base_bm25_weight, base_dense_weight);
+    }
+    if word_count >= 60 {
+        return (0.0, (base_bm25_weight + base_dense_weight).max(1.0));
+    }
+    let ratio = (60 - word_count) as f64 / 30.0;
+    let bm25_w = base_bm25_weight * ratio;
+    let total = base_bm25_weight + base_dense_weight;
+    (bm25_w, (total - bm25_w).max(base_dense_weight))
+}
+
 /// Reciprocal Rank Fusion score helper (1-indexed ranks, equal weight 1.0/1.0).
 pub fn rrf_score(bm25_rank: Option<usize>, dense_rank: Option<usize>, k: f64) -> f64 {
     weighted_rrf_score(bm25_rank, dense_rank, k, 1.0, 1.0)
@@ -386,6 +411,28 @@ mod tests {
         assert_eq!(escape_redis_tag("acme-corp_1"), "acme\\-corp_1");
         assert!(normalize_tenant_id("acme} | @mode:{bm25").is_err());
         assert!(normalize_tenant_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn test_dynamic_rrf_weights_preserve_short_and_decay_paragraph_queries() {
+        let short = "Does vitamin D deficiency increase multiple sclerosis risk?";
+        assert_eq!(compute_dynamic_rrf_weights(short, 0.25, 0.75), (0.25, 0.75));
+
+        let mid = (0..45)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (mid_b, mid_d) = compute_dynamic_rrf_weights(&mid, 0.25, 0.75);
+        assert!(mid_b > 0.10 && mid_b < 0.15, "mid_b={mid_b}");
+        assert!((mid_b + mid_d - 1.0).abs() < 1e-9);
+
+        let long = (0..80)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (long_b, long_d) = compute_dynamic_rrf_weights(&long, 0.25, 0.75);
+        assert_eq!(long_b, 0.0);
+        assert_eq!(long_d, 1.0);
     }
 
     #[test]

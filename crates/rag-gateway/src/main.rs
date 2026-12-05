@@ -11,19 +11,19 @@ use rag_core::cache_guard::check_semantic_cache_safety;
 use rag_core::chunker::chunk_document;
 use rag_core::citation::verify_citations;
 use rag_core::{
-    should_trigger_adaptive_rerank, AuditEvent, AuthError, AuthPolicy, CachedAnswer,
-    CircuitBreaker, GatewayConfig, MetricsRegistry, Principal, RetrievalMode, StageLatenciesMs,
-    TokenBucketLimiter, TokenUsage, TraceContext,
+    compute_dynamic_rrf_weights, should_trigger_adaptive_rerank, AuditEvent, AuthError, AuthPolicy,
+    CachedAnswer, CircuitBreaker, GatewayConfig, MetricsRegistry, Principal, RetrievalMode,
+    StageLatenciesMs, TokenBucketLimiter, TokenUsage, TraceContext,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
 use rag_proto::v1::{
-    DeleteDocumentRequest, DeleteDocumentResponse, FinalSummary, GetAuditSummaryRequest,
-    GetAuditSummaryResponse, GetMetricsRequest, GetMetricsResponse, HealthCheckRequest,
-    HealthCheckResponse, IngestRequest, IngestResponse, ModeAuditStats, PurgeTenantRequest,
-    PurgeTenantResponse, QueryRequest, QueryResponse, QueryStreamEvent, RetrievalMetadata,
-    TokenDelta,
+    DeleteDocumentRequest, DeleteDocumentResponse, DocumentSummary, FinalSummary,
+    GetAuditSummaryRequest, GetAuditSummaryResponse, GetMetricsRequest, GetMetricsResponse,
+    HealthCheckRequest, HealthCheckResponse, IngestRequest, IngestResponse, ListDocumentsRequest,
+    ListDocumentsResponse, ModeAuditStats, PurgeTenantRequest, PurgeTenantResponse, QueryRequest,
+    QueryResponse, QueryStreamEvent, RetrievalMetadata, TokenDelta,
 };
 use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
 use rand::Rng;
@@ -413,9 +413,14 @@ impl RagGateway for GatewayService {
             }
         }
 
-        // Stage 3: Multi-strategy PostgreSQL retrieval.
+        // Stage 3: Multi-strategy PostgreSQL retrieval (with query-length-aware dynamic RRF weights).
         let retrieve_start = Instant::now();
         let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(15);
+        let (dyn_bm25_w, dyn_dense_w) = compute_dynamic_rrf_weights(
+            &query_text,
+            self.cfg.rrf_bm25_weight,
+            self.cfg.rrf_dense_weight,
+        );
         let mut chunks = match mode {
             RetrievalMode::Bm25 => {
                 self.store
@@ -438,38 +443,60 @@ impl RagGateway for GatewayService {
                     .await
             }
             RetrievalMode::HybridRrf => {
-                self.store
-                    .search_hybrid_rrf(
-                        &tenant_id,
-                        &query_text,
-                        &query_embedding,
-                        HybridRrfParams {
-                            candidate_pool,
+                if dyn_bm25_w <= 0.0 {
+                    self.store
+                        .search_dense(
+                            &tenant_id,
+                            &query_embedding,
                             top_k,
-                            rrf_k: self.cfg.rrf_k,
-                            bm25_weight: self.cfg.rrf_bm25_weight,
-                            dense_weight: self.cfg.rrf_dense_weight,
-                        },
-                        metadata_filter_json.as_ref(),
-                    )
-                    .await
+                            metadata_filter_json.as_ref(),
+                        )
+                        .await
+                } else {
+                    self.store
+                        .search_hybrid_rrf(
+                            &tenant_id,
+                            &query_text,
+                            &query_embedding,
+                            HybridRrfParams {
+                                candidate_pool,
+                                top_k,
+                                rrf_k: self.cfg.rrf_k,
+                                bm25_weight: dyn_bm25_w,
+                                dense_weight: dyn_dense_w,
+                            },
+                            metadata_filter_json.as_ref(),
+                        )
+                        .await
+                }
             }
             RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
-                self.store
-                    .search_hybrid_rrf(
-                        &tenant_id,
-                        &query_text,
-                        &query_embedding,
-                        HybridRrfParams {
+                if dyn_bm25_w <= 0.0 {
+                    self.store
+                        .search_dense(
+                            &tenant_id,
+                            &query_embedding,
                             candidate_pool,
-                            top_k: candidate_pool,
-                            rrf_k: self.cfg.rrf_k,
-                            bm25_weight: self.cfg.rrf_bm25_weight,
-                            dense_weight: self.cfg.rrf_dense_weight,
-                        },
-                        metadata_filter_json.as_ref(),
-                    )
-                    .await
+                            metadata_filter_json.as_ref(),
+                        )
+                        .await
+                } else {
+                    self.store
+                        .search_hybrid_rrf(
+                            &tenant_id,
+                            &query_text,
+                            &query_embedding,
+                            HybridRrfParams {
+                                candidate_pool,
+                                top_k: candidate_pool,
+                                rrf_k: self.cfg.rrf_k,
+                                bm25_weight: dyn_bm25_w,
+                                dense_weight: dyn_dense_w,
+                            },
+                            metadata_filter_json.as_ref(),
+                        )
+                        .await
+                }
             }
         }
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -787,9 +814,14 @@ impl RagGateway for GatewayService {
                 latencies.cache_ms = elapsed_ms(cache_start);
             }
 
-            // Stage 3: Retrieval + optional/adaptive reranking
+            // Stage 3: Retrieval + optional/adaptive reranking (with query-length-aware dynamic RRF weights)
             let retrieve_start = Instant::now();
             let candidate_pool = (top_k * svc.cfg.candidate_pool_multiplier).max(15);
+            let (dyn_bm25_w, dyn_dense_w) = compute_dynamic_rrf_weights(
+                &query_text,
+                svc.cfg.rrf_bm25_weight,
+                svc.cfg.rrf_dense_weight,
+            );
             let chunks_res = match mode {
                 RetrievalMode::Bm25 => {
                     svc.store
@@ -812,38 +844,60 @@ impl RagGateway for GatewayService {
                         .await
                 }
                 RetrievalMode::HybridRrf => {
-                    svc.store
-                        .search_hybrid_rrf(
-                            &tenant_id,
-                            &query_text,
-                            &query_embedding,
-                            HybridRrfParams {
-                                candidate_pool,
+                    if dyn_bm25_w <= 0.0 {
+                        svc.store
+                            .search_dense(
+                                &tenant_id,
+                                &query_embedding,
                                 top_k,
-                                rrf_k: svc.cfg.rrf_k,
-                                bm25_weight: svc.cfg.rrf_bm25_weight,
-                                dense_weight: svc.cfg.rrf_dense_weight,
-                            },
-                            metadata_filter_json.as_ref(),
-                        )
-                        .await
+                                metadata_filter_json.as_ref(),
+                            )
+                            .await
+                    } else {
+                        svc.store
+                            .search_hybrid_rrf(
+                                &tenant_id,
+                                &query_text,
+                                &query_embedding,
+                                HybridRrfParams {
+                                    candidate_pool,
+                                    top_k,
+                                    rrf_k: svc.cfg.rrf_k,
+                                    bm25_weight: dyn_bm25_w,
+                                    dense_weight: dyn_dense_w,
+                                },
+                                metadata_filter_json.as_ref(),
+                            )
+                            .await
+                    }
                 }
                 RetrievalMode::HybridRerank | RetrievalMode::HybridAdaptive => {
-                    svc.store
-                        .search_hybrid_rrf(
-                            &tenant_id,
-                            &query_text,
-                            &query_embedding,
-                            HybridRrfParams {
+                    if dyn_bm25_w <= 0.0 {
+                        svc.store
+                            .search_dense(
+                                &tenant_id,
+                                &query_embedding,
                                 candidate_pool,
-                                top_k: candidate_pool,
-                                rrf_k: svc.cfg.rrf_k,
-                                bm25_weight: svc.cfg.rrf_bm25_weight,
-                                dense_weight: svc.cfg.rrf_dense_weight,
-                            },
-                            metadata_filter_json.as_ref(),
-                        )
-                        .await
+                                metadata_filter_json.as_ref(),
+                            )
+                            .await
+                    } else {
+                        svc.store
+                            .search_hybrid_rrf(
+                                &tenant_id,
+                                &query_text,
+                                &query_embedding,
+                                HybridRrfParams {
+                                    candidate_pool,
+                                    top_k: candidate_pool,
+                                    rrf_k: svc.cfg.rrf_k,
+                                    bm25_weight: dyn_bm25_w,
+                                    dense_weight: dyn_dense_w,
+                                },
+                                metadata_filter_json.as_ref(),
+                            )
+                            .await
+                    }
                 }
             };
             let mut chunks = match chunks_res {
@@ -1135,6 +1189,58 @@ impl RagGateway for GatewayService {
             documents_ingested: docs_ingested,
             chunks_indexed,
             elapsed_ms: elapsed,
+        }))
+    }
+
+    async fn list_documents(
+        &self,
+        request: Request<ListDocumentsRequest>,
+    ) -> Result<Response<ListDocumentsResponse>, Status> {
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
+        let req = request.into_inner();
+        let limit = if req.limit == 0 {
+            20usize
+        } else {
+            (req.limit as usize).clamp(1, 100)
+        };
+        let offset = req.offset as usize;
+
+        let page = self
+            .store
+            .list_documents(&tenant_id, limit, offset)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let documents = page
+            .documents
+            .into_iter()
+            .map(|d| {
+                let mut meta_map = std::collections::HashMap::new();
+                if let Some(obj) = d.metadata.as_object() {
+                    for (k, v) in obj {
+                        let vs = v
+                            .as_str()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| v.to_string());
+                        meta_map.insert(k.clone(), vs);
+                    }
+                }
+                DocumentSummary {
+                    doc_id: d.doc_id,
+                    title: d.title,
+                    chunk_count: d.chunk_count,
+                    metadata: meta_map,
+                    updated_at: d.updated_at,
+                }
+            })
+            .collect();
+
+        Ok(Response::new(ListDocumentsResponse {
+            tenant_id,
+            total_documents: page.total_documents,
+            documents,
         }))
     }
 

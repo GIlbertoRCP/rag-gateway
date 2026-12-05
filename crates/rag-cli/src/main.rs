@@ -15,7 +15,7 @@ use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_client::RagGatewayClient;
 use rag_proto::v1::{
     DeleteDocumentRequest, DocumentInput, GetAuditSummaryRequest, GetMetricsRequest,
-    HealthCheckRequest, IngestRequest, PurgeTenantRequest, QueryRequest,
+    HealthCheckRequest, IngestRequest, ListDocumentsRequest, PurgeTenantRequest, QueryRequest,
 };
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
@@ -56,20 +56,20 @@ struct Cli {
     api_key: String,
 
     /// Optional PEM CA certificate to verify the gateway's TLS certificate
-    #[arg(long, env = "RAG_TLS_CA_CERT")]
-    tls_ca_cert: Option<PathBuf>,
+    #[arg(long, env = "RAG_TLS_CA_CERT", default_value = "")]
+    tls_ca_cert: String,
 
     /// Optional TLS SNI domain name override (defaults to host from --addr)
-    #[arg(long, env = "RAG_TLS_DOMAIN")]
-    tls_domain: Option<String>,
+    #[arg(long, env = "RAG_TLS_DOMAIN", default_value = "")]
+    tls_domain: String,
 
     /// Optional PEM client certificate for mutual TLS (mTLS)
-    #[arg(long, env = "RAG_TLS_CLIENT_CERT")]
-    tls_client_cert: Option<PathBuf>,
+    #[arg(long, env = "RAG_TLS_CLIENT_CERT", default_value = "")]
+    tls_client_cert: String,
 
     /// Optional PEM client private key for mutual TLS (mTLS)
-    #[arg(long, env = "RAG_TLS_CLIENT_KEY")]
-    tls_client_key: Option<PathBuf>,
+    #[arg(long, env = "RAG_TLS_CLIENT_KEY", default_value = "")]
+    tls_client_key: String,
 
     #[command(subcommand)]
     command: Commands,
@@ -134,6 +134,16 @@ enum Commands {
         tenant: String,
     },
 
+    /// List indexed documents (with chunk counts and metadata) for a tenant
+    ListDocs {
+        #[arg(short = 't', long, default_value = "")]
+        tenant: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
+
     /// Erase all documents, chunks, query logs, audits, and cached entries for a tenant (GDPR purge)
     PurgeTenant {
         #[arg(short = 't', long)]
@@ -193,11 +203,20 @@ async fn main() -> Result<()> {
                 .context("API key must contain valid ASCII characters")?,
         )
     };
+    let non_empty_path = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| PathBuf::from(t))
+    };
+    let tls_ca = non_empty_path(&cli.tls_ca_cert);
+    let tls_dom = (!cli.tls_domain.trim().is_empty()).then_some(cli.tls_domain.trim());
+    let tls_cert = non_empty_path(&cli.tls_client_cert);
+    let tls_key = non_empty_path(&cli.tls_client_key);
+
     let tls_config = build_client_tls_config(
-        cli.tls_ca_cert.as_deref(),
-        cli.tls_domain.as_deref(),
-        cli.tls_client_cert.as_deref(),
-        cli.tls_client_key.as_deref(),
+        tls_ca.as_deref(),
+        tls_dom,
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
     )?;
 
     let mut endpoint = Channel::from_shared(cli.addr.clone())?;
@@ -467,6 +486,38 @@ async fn main() -> Result<()> {
                 "DeleteDocument(tenant='{}', doc_id='{}'): deleted={}, chunks_deleted={}, cache_entries_invalidated={}",
                 tenant, doc_id, resp.deleted, resp.chunks_deleted, resp.cache_entries_invalidated
             );
+        }
+
+        Commands::ListDocs {
+            tenant,
+            limit,
+            offset,
+        } => {
+            let resp = client
+                .list_documents(ListDocumentsRequest {
+                    tenant_id: tenant,
+                    limit,
+                    offset,
+                })
+                .await?
+                .into_inner();
+            println!(
+                "=== Indexed Documents (tenant='{}', total={}, showing={}) ===",
+                resp.tenant_id,
+                resp.total_documents,
+                resp.documents.len()
+            );
+            for d in &resp.documents {
+                let meta_str = if d.metadata.is_empty() {
+                    String::new()
+                } else {
+                    format!(" meta={:?}", d.metadata)
+                };
+                println!(
+                    "  - [{}] {} ({} chunk(s), updated {}){}",
+                    d.doc_id, d.title, d.chunk_count, d.updated_at, meta_str
+                );
+            }
         }
 
         Commands::PurgeTenant { tenant, yes } => {

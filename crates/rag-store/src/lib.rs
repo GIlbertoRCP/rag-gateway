@@ -32,6 +32,21 @@ pub struct TenantAuditSummary {
     pub by_mode: Vec<ModeAuditSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DocumentListItem {
+    pub doc_id: String,
+    pub title: String,
+    pub chunk_count: u64,
+    pub metadata: JsonValue,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentListPage {
+    pub total_documents: u64,
+    pub documents: Vec<DocumentListItem>,
+}
+
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
@@ -599,6 +614,59 @@ impl PgStore {
             chunks_res.rows_affected(),
             logs_res.rows_affected(),
         ))
+    }
+
+    /// Lists indexed documents for `tenant_id` with chunk counts and metadata, ordered by most recently updated.
+    pub async fn list_documents(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> RagResult<DocumentListPage> {
+        let total_row =
+            sqlx::query("SELECT COUNT(*)::bigint AS cnt FROM documents WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| RagError::Database(format!("count documents failed: {e}")))?;
+        let total_documents = total_row.get::<i64, _>("cnt").max(0) as u64;
+
+        let rows = sqlx::query(
+            "SELECT
+                d.doc_id,
+                d.title,
+                d.metadata,
+                to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at,
+                COUNT(c.id)::bigint AS chunk_count
+             FROM documents d
+             LEFT JOIN chunks c ON c.tenant_id = d.tenant_id AND c.doc_id = d.doc_id
+             WHERE d.tenant_id = $1
+             GROUP BY d.tenant_id, d.doc_id, d.title, d.metadata, d.updated_at
+             ORDER BY d.updated_at DESC, d.doc_id ASC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("list_documents failed: {e}")))?;
+
+        let documents = rows
+            .into_iter()
+            .map(|r| DocumentListItem {
+                doc_id: r.get("doc_id"),
+                title: r.get("title"),
+                chunk_count: r.get::<i64, _>("chunk_count").max(0) as u64,
+                metadata: r.get("metadata"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect();
+
+        Ok(DocumentListPage {
+            total_documents,
+            documents,
+        })
     }
 }
 

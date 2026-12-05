@@ -12,6 +12,9 @@ service RagGateway {
   // Ingest one or more documents: chunk, embed, and index in PostgreSQL (pgvector + tsvector).
   rpc Ingest(IngestRequest) returns (IngestResponse);
 
+  // List indexed documents (with chunk counts and metadata) scoped to a tenant.
+  rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
+
   // Delete a single document (and its chunks) for a tenant and invalidate that tenant's semantic cache.
   rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
 
@@ -166,6 +169,29 @@ message IngestResponse {
   uint32 documents_ingested = 1;
   uint32 chunks_indexed = 2;
   double elapsed_ms = 3;
+}
+
+message ListDocumentsRequest {
+  // Optional tenant namespace (auto-bound for tenant keys).
+  string tenant_id = 1;
+  // Page size (default: 20, max: 100).
+  uint32 limit = 2;
+  // Pagination offset (default: 0).
+  uint32 offset = 3;
+}
+
+message DocumentSummary {
+  string doc_id = 1;
+  string title = 2;
+  uint64 chunk_count = 3;
+  map<string, string> metadata = 4;
+  string updated_at = 5;
+}
+
+message ListDocumentsResponse {
+  string tenant_id = 1;
+  uint64 total_documents = 2;
+  repeated DocumentSummary documents = 3;
 }
 
 message DeleteDocumentRequest {
