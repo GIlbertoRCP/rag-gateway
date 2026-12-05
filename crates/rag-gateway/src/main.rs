@@ -30,7 +30,7 @@ use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Server;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -1318,9 +1318,46 @@ async fn main() -> Result<()> {
         });
     }
 
-    tracing::info!(%addr, "rag-gateway listening for gRPC traffic");
+    let tls_cert = service.cfg.tls_cert_path.trim().to_string();
+    let tls_key = service.cfg.tls_key_path.trim().to_string();
+    let tls_client_ca = service.cfg.tls_client_ca_path.trim().to_string();
 
-    Server::builder()
+    let mut server_builder = Server::builder();
+    let (tls_enabled, mtls_enabled) = match (tls_cert.is_empty(), tls_key.is_empty()) {
+        (true, true) => (false, false),
+        (false, false) => {
+            let cert = std::fs::read(&tls_cert)
+                .map_err(|e| anyhow::anyhow!("failed to read TLS_CERT_PATH '{tls_cert}': {e}"))?;
+            let key = std::fs::read(&tls_key)
+                .map_err(|e| anyhow::anyhow!("failed to read TLS_KEY_PATH '{tls_key}': {e}"))?;
+            let mut tls_cfg = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
+            let mtls = if !tls_client_ca.is_empty() {
+                let ca = std::fs::read(&tls_client_ca).map_err(|e| {
+                    anyhow::anyhow!("failed to read TLS_CLIENT_CA_PATH '{tls_client_ca}': {e}")
+                })?;
+                tls_cfg = tls_cfg.client_ca_root(Certificate::from_pem(ca));
+                true
+            } else {
+                false
+            };
+            server_builder = server_builder.tls_config(tls_cfg)?;
+            (true, mtls)
+        }
+        _ => {
+            anyhow::bail!(
+                "TLS_CERT_PATH and TLS_KEY_PATH must either both be set or both be empty"
+            );
+        }
+    };
+
+    tracing::info!(
+        %addr,
+        tls_enabled,
+        mtls_enabled,
+        "rag-gateway listening for gRPC traffic"
+    );
+
+    server_builder
         .add_service(RagGatewayServer::new(service))
         .serve_with_shutdown(addr, shutdown_signal())
         .await?;

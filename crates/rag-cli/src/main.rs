@@ -20,7 +20,7 @@ use rag_proto::v1::{
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
-use tonic::transport::Channel;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use tonic::{Request, Status};
 
 #[derive(Clone)]
@@ -54,6 +54,22 @@ struct Cli {
     /// Optional API key sent as `x-api-key` gRPC metadata header
     #[arg(long, env = "RAG_API_KEY", default_value = "")]
     api_key: String,
+
+    /// Optional PEM CA certificate to verify the gateway's TLS certificate
+    #[arg(long, env = "RAG_TLS_CA_CERT")]
+    tls_ca_cert: Option<PathBuf>,
+
+    /// Optional TLS SNI domain name override (defaults to host from --addr)
+    #[arg(long, env = "RAG_TLS_DOMAIN")]
+    tls_domain: Option<String>,
+
+    /// Optional PEM client certificate for mutual TLS (mTLS)
+    #[arg(long, env = "RAG_TLS_CLIENT_CERT")]
+    tls_client_cert: Option<PathBuf>,
+
+    /// Optional PEM client private key for mutual TLS (mTLS)
+    #[arg(long, env = "RAG_TLS_CLIENT_KEY")]
+    tls_client_key: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -177,7 +193,18 @@ async fn main() -> Result<()> {
                 .context("API key must contain valid ASCII characters")?,
         )
     };
-    let channel = Channel::from_shared(cli.addr.clone())?
+    let tls_config = build_client_tls_config(
+        cli.tls_ca_cert.as_deref(),
+        cli.tls_domain.as_deref(),
+        cli.tls_client_cert.as_deref(),
+        cli.tls_client_key.as_deref(),
+    )?;
+
+    let mut endpoint = Channel::from_shared(cli.addr.clone())?;
+    if let Some(ref tls) = tls_config {
+        endpoint = endpoint.tls_config(tls.clone())?;
+    }
+    let channel = endpoint
         .connect()
         .await
         .with_context(|| format!("failed to connect to rag-gateway at {}", cli.addr))?;
@@ -569,6 +596,7 @@ async fn main() -> Result<()> {
             run_load_bench(BenchConfig {
                 addr: cli.addr,
                 api_key: api_key_val,
+                tls_config,
                 mode: parsed_mode,
                 concurrency: concurrency.max(1),
                 total_requests: requests.max(1),
@@ -620,6 +648,7 @@ fn load_bench_queries(path: Option<PathBuf>) -> Result<Vec<String>> {
 struct BenchConfig {
     addr: String,
     api_key: Option<MetadataValue<tonic::metadata::Ascii>>,
+    tls_config: Option<ClientTlsConfig>,
     mode: RetrievalMode,
     concurrency: usize,
     total_requests: usize,
@@ -629,10 +658,45 @@ struct BenchConfig {
     tenant_id: String,
 }
 
+fn build_client_tls_config(
+    ca_cert: Option<&std::path::Path>,
+    domain: Option<&str>,
+    client_cert: Option<&std::path::Path>,
+    client_key: Option<&std::path::Path>,
+) -> Result<Option<ClientTlsConfig>> {
+    if ca_cert.is_none() && client_cert.is_none() && client_key.is_none() {
+        return Ok(None);
+    }
+    let mut cfg = ClientTlsConfig::new();
+    if let Some(ca_path) = ca_cert {
+        let pem = std::fs::read(ca_path)
+            .with_context(|| format!("failed to read TLS CA cert '{}'", ca_path.display()))?;
+        cfg = cfg.ca_certificate(Certificate::from_pem(pem));
+    }
+    if let Some(dom) = domain {
+        if !dom.trim().is_empty() {
+            cfg = cfg.domain_name(dom.trim().to_string());
+        }
+    }
+    match (client_cert, client_key) {
+        (Some(c), Some(k)) => {
+            let cert_pem = std::fs::read(c)
+                .with_context(|| format!("failed to read TLS client cert '{}'", c.display()))?;
+            let key_pem = std::fs::read(k)
+                .with_context(|| format!("failed to read TLS client key '{}'", k.display()))?;
+            cfg = cfg.identity(Identity::from_pem(cert_pem, key_pem));
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("--tls-client-cert and --tls-client-key must be provided together"),
+    }
+    Ok(Some(cfg))
+}
+
 async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
     let BenchConfig {
         addr,
         api_key,
+        tls_config,
         mode,
         concurrency,
         total_requests,
@@ -657,6 +721,7 @@ async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
     for worker_id in 0..concurrency {
         let addr = addr.clone();
         let api_key = api_key.clone();
+        let tls_config = tls_config.clone();
         let tenant_id = tenant_id.clone();
         let hist = Arc::clone(&hist);
         let completed = Arc::clone(&completed);
@@ -666,10 +731,17 @@ async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
         let pool = Arc::clone(&pool);
 
         handles.push(tokio::spawn(async move {
-            let Ok(ep) = Channel::from_shared(addr) else {
+            let Ok(mut ep) = Channel::from_shared(addr) else {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            if let Some(tls) = tls_config {
+                let Ok(ep_tls) = ep.tls_config(tls) else {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                ep = ep_tls;
+            }
             let Ok(channel) = ep.connect().await else {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return;
