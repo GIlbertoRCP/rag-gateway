@@ -11,9 +11,9 @@ use rag_core::cache_guard::check_semantic_cache_safety;
 use rag_core::chunker::chunk_document;
 use rag_core::citation::verify_citations;
 use rag_core::{
-    normalize_tenant_id, should_trigger_adaptive_rerank, AuditEvent, CachedAnswer, CircuitBreaker,
-    GatewayConfig, MetricsRegistry, RetrievalMode, StageLatenciesMs, TokenBucketLimiter,
-    TokenUsage,
+    should_trigger_adaptive_rerank, AuditEvent, AuthError, AuthPolicy, CachedAnswer,
+    CircuitBreaker, GatewayConfig, MetricsRegistry, Principal, RetrievalMode, StageLatenciesMs,
+    TokenBucketLimiter, TokenUsage,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
@@ -44,6 +44,7 @@ struct GatewayService {
     llm: Arc<dyn LlmGenerator>,
     limiter: Arc<TokenBucketLimiter>,
     cache_cb: Arc<CircuitBreaker>,
+    auth: Arc<AuthPolicy>,
     metrics: Arc<MetricsRegistry>,
 }
 
@@ -62,30 +63,55 @@ impl GatewayService {
         Ok(self.cfg.default_retrieval_mode)
     }
 
-    fn resolve_client_id(&self, req: &Request<QueryRequest>) -> String {
-        if let Some(hdr) = req.metadata().get("x-api-key") {
-            if let Ok(val) = hdr.to_str() {
-                if !val.trim().is_empty() {
-                    return val.trim().to_string();
-                }
-            }
-        }
-        let body_id = req.get_ref().client_id.trim();
-        if !body_id.is_empty() {
-            body_id.to_string()
+    fn authenticate_request<T>(&self, req: &Request<T>) -> Result<Principal, Status> {
+        let presented = if let Some(hdr) = req.metadata().get("x-api-key") {
+            Some(
+                hdr.to_str()
+                    .map_err(|_| Status::unauthenticated("x-api-key header is not valid ASCII"))?,
+            )
+        } else if let Some(hdr) = req.metadata().get("authorization") {
+            let val = hdr
+                .to_str()
+                .map_err(|_| Status::unauthenticated("authorization header is not valid ASCII"))?;
+            val.strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+                .or(Some(val))
         } else {
-            "anonymous".to_string()
-        }
+            None
+        };
+
+        self.auth
+            .authenticate(presented)
+            .map_err(auth_err_to_status)
     }
 
-    fn resolve_tenant_id<T>(req: &Request<T>, body_tenant: &str) -> Result<String, Status> {
-        if let Some(raw_hdr) = req.metadata().get("x-tenant-id") {
-            let hdr_str = raw_hdr
-                .to_str()
-                .map_err(|_| Status::invalid_argument("x-tenant-id header is not valid ASCII"))?;
-            return normalize_tenant_id(hdr_str).map_err(Status::invalid_argument);
+    fn resolve_client_id(&self, req: &Request<QueryRequest>, principal: &Principal) -> String {
+        let body_id = req.get_ref().client_id.trim();
+        if !body_id.is_empty() {
+            return body_id.to_string();
         }
-        normalize_tenant_id(body_tenant).map_err(Status::invalid_argument)
+        if let Some(label) = principal.audit_identity() {
+            return label.to_string();
+        }
+        "anonymous".to_string()
+    }
+
+    fn authorize_tenant<T>(
+        &self,
+        req: &Request<T>,
+        body_tenant: &str,
+        principal: &Principal,
+    ) -> Result<String, Status> {
+        let requested = if let Some(raw_hdr) = req.metadata().get("x-tenant-id") {
+            raw_hdr
+                .to_str()
+                .map_err(|_| Status::invalid_argument("x-tenant-id header is not valid ASCII"))?
+        } else {
+            body_tenant
+        };
+        principal
+            .authorize_tenant(requested)
+            .map_err(auth_err_to_status)
     }
 
     async fn lookup_cache_guarded(
@@ -200,8 +226,10 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<QueryResponse>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
-        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
-        let client_id = self.resolve_client_id(&request);
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
+        let client_id = self.resolve_client_id(&request, &principal);
         let rate_key = format!("{tenant_id}:{client_id}");
 
         if !self.limiter.allow(&rate_key) {
@@ -559,8 +587,10 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<Self::QueryStreamStream>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
-        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
-        let client_id = self.resolve_client_id(&request);
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
+        let client_id = self.resolve_client_id(&request, &principal);
         let rate_key = format!("{tenant_id}:{client_id}");
 
         if !self.limiter.allow(&rate_key) {
@@ -935,7 +965,9 @@ impl RagGateway for GatewayService {
         request: Request<IngestRequest>,
     ) -> Result<Response<IngestResponse>, Status> {
         let start = Instant::now();
-        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
         let req = request.into_inner();
         let chunk_size = if req.chunk_size == 0 {
             800usize
@@ -1016,7 +1048,9 @@ impl RagGateway for GatewayService {
         &self,
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<DeleteDocumentResponse>, Status> {
-        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
         let doc_id = request.into_inner().doc_id.trim().to_string();
         if doc_id.is_empty() {
             return Err(Status::invalid_argument("doc_id must not be empty"));
@@ -1054,13 +1088,14 @@ impl RagGateway for GatewayService {
         &self,
         request: Request<PurgeTenantRequest>,
     ) -> Result<Response<PurgeTenantResponse>, Status> {
+        let principal = self.authenticate_request(&request)?;
         let raw_tenant = request.get_ref().tenant_id.trim();
         if raw_tenant.is_empty() {
             return Err(Status::invalid_argument(
                 "tenant_id must be explicitly specified for PurgeTenant",
             ));
         }
-        let tenant_id = Self::resolve_tenant_id(&request, raw_tenant)?;
+        let tenant_id = self.authorize_tenant(&request, raw_tenant, &principal)?;
 
         let (documents_deleted, chunks_deleted, query_logs_deleted) = self
             .store
@@ -1089,8 +1124,9 @@ impl RagGateway for GatewayService {
 
     async fn get_metrics(
         &self,
-        _request: Request<GetMetricsRequest>,
+        request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
+        let _principal = self.authenticate_request(&request)?;
         let mut snap = self.metrics.snapshot();
         snap.cache_circuit_state = self.cache_cb.state().as_str().to_string();
         Ok(Response::new(snap.to_proto()))
@@ -1115,6 +1151,14 @@ impl RagGateway for GatewayService {
             ),
             llm_backend: self.llm.backend_name().to_string(),
         }))
+    }
+}
+
+fn auth_err_to_status(err: AuthError) -> Status {
+    match err {
+        AuthError::Unauthenticated(msg) => Status::unauthenticated(msg),
+        AuthError::PermissionDenied(msg) => Status::permission_denied(msg),
+        AuthError::InvalidTenant(msg) => Status::invalid_argument(msg),
     }
 }
 
@@ -1158,6 +1202,16 @@ async fn main() -> Result<()> {
     let reranker = build_reranker(&cfg)?;
     let llm = build_llm(&cfg)?;
 
+    let auth = Arc::new(
+        AuthPolicy::from_spec(&cfg.api_keys)
+            .map_err(|e| anyhow::anyhow!("invalid API_KEYS configuration: {e}"))?,
+    );
+    tracing::info!(
+        auth_enabled = auth.is_enabled(),
+        configured_keys = auth.key_count(),
+        "Initialized gRPC API-key & tenant-binding auth policy"
+    );
+
     let service = GatewayService {
         limiter: Arc::new(TokenBucketLimiter::new(
             cfg.rate_limit_capacity,
@@ -1167,6 +1221,7 @@ async fn main() -> Result<()> {
             cfg.cache_cb_failure_threshold,
             Duration::from_secs(cfg.cache_cb_cooldown_secs),
         )),
+        auth,
         metrics: Arc::new(MetricsRegistry::new()),
         cfg,
         store,

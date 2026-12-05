@@ -43,6 +43,7 @@ services:
     environment:
       GATEWAY_BIND_ADDR: 0.0.0.0:50051
       METRICS_BIND_ADDR: ${METRICS_BIND_ADDR:-0.0.0.0:9090}
+      API_KEYS: ${API_KEYS:-}
       DATABASE_URL: postgres://rag:rag_password@postgres:5432/rag_gateway
       REDIS_URL: redis://redis:6379
       DEFAULT_RETRIEVAL_MODE: ${DEFAULT_RETRIEVAL_MODE:-hybrid_rrf}
@@ -110,6 +111,7 @@ services:
       - rag-gateway
     environment:
       RAG_GATEWAY_ADDR: http://rag-gateway:50051
+      RAG_API_KEY: ${RAG_API_KEY:-}
       RAG_LLM_BACKEND: ${RAG_LLM_BACKEND:-mock}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}

@@ -19,7 +19,23 @@ use rag_proto::v1::{
 };
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
-use tonic::Request;
+use tonic::service::Interceptor;
+use tonic::transport::Channel;
+use tonic::{Request, Status};
+
+#[derive(Clone)]
+struct ApiKeyInterceptor {
+    api_key: Option<MetadataValue<tonic::metadata::Ascii>>,
+}
+
+impl Interceptor for ApiKeyInterceptor {
+    fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
+        if let Some(ref key) = self.api_key {
+            req.metadata_mut().insert("x-api-key", key.clone());
+        }
+        Ok(req)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,6 +50,10 @@ struct Cli {
         default_value = "http://127.0.0.1:50051"
     )]
     addr: String,
+
+    /// Optional API key sent as `x-api-key` gRPC metadata header
+    #[arg(long, env = "RAG_API_KEY", default_value = "")]
+    api_key: String,
 
     #[command(subcommand)]
     command: Commands,
@@ -54,7 +74,7 @@ enum Commands {
         chunk_overlap: u32,
         #[arg(long, default_value_t = 25)]
         batch_size: usize,
-        #[arg(short = 't', long, default_value = "default")]
+        #[arg(short = 't', long, default_value = "")]
         tenant: String,
     },
 
@@ -72,7 +92,7 @@ enum Commands {
         header_mode: bool,
         #[arg(long, default_value = "ragctl-user")]
         client_id: String,
-        #[arg(short = 't', long, default_value = "default")]
+        #[arg(short = 't', long, default_value = "")]
         tenant: String,
         /// Use server-streaming QueryStream RPC (prints retrieved sources first, then streamed tokens + TTFT)
         #[arg(long, default_value_t = false)]
@@ -85,7 +105,7 @@ enum Commands {
     /// Delete a single document (and its chunks) for a tenant and invalidate that tenant's cache
     DeleteDoc {
         doc_id: String,
-        #[arg(short = 't', long, default_value = "default")]
+        #[arg(short = 't', long, default_value = "")]
         tenant: String,
     },
 
@@ -114,7 +134,7 @@ enum Commands {
         /// Optional JSONL queries file (BEIR `queries.jsonl`); uses built-in queries if omitted
         #[arg(long)]
         queries_file: Option<PathBuf>,
-        #[arg(short = 't', long, default_value = "default")]
+        #[arg(short = 't', long, default_value = "")]
         tenant: String,
     },
 }
@@ -138,9 +158,24 @@ struct RawJsonlQuery {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut client = RagGatewayClient::connect(cli.addr.clone())
+    let api_key_val = if cli.api_key.trim().is_empty() {
+        None
+    } else {
+        Some(
+            MetadataValue::try_from(cli.api_key.trim())
+                .context("API key must contain valid ASCII characters")?,
+        )
+    };
+    let channel = Channel::from_shared(cli.addr.clone())?
+        .connect()
         .await
         .with_context(|| format!("failed to connect to rag-gateway at {}", cli.addr))?;
+    let mut client = RagGatewayClient::with_interceptor(
+        channel,
+        ApiKeyInterceptor {
+            api_key: api_key_val.clone(),
+        },
+    );
 
     match cli.command {
         Commands::Health => {
@@ -476,6 +511,7 @@ async fn main() -> Result<()> {
             let query_pool = load_bench_queries(queries_file)?;
             run_load_bench(BenchConfig {
                 addr: cli.addr,
+                api_key: api_key_val,
                 mode: parsed_mode,
                 concurrency: concurrency.max(1),
                 total_requests: requests.max(1),
@@ -526,6 +562,7 @@ fn load_bench_queries(path: Option<PathBuf>) -> Result<Vec<String>> {
 
 struct BenchConfig {
     addr: String,
+    api_key: Option<MetadataValue<tonic::metadata::Ascii>>,
     mode: RetrievalMode,
     concurrency: usize,
     total_requests: usize,
@@ -538,6 +575,7 @@ struct BenchConfig {
 async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
     let BenchConfig {
         addr,
+        api_key,
         mode,
         concurrency,
         total_requests,
@@ -561,6 +599,7 @@ async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
 
     for worker_id in 0..concurrency {
         let addr = addr.clone();
+        let api_key = api_key.clone();
         let tenant_id = tenant_id.clone();
         let hist = Arc::clone(&hist);
         let completed = Arc::clone(&completed);
@@ -570,10 +609,16 @@ async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
         let pool = Arc::clone(&pool);
 
         handles.push(tokio::spawn(async move {
-            let Ok(mut client) = RagGatewayClient::connect(addr).await else {
+            let Ok(ep) = Channel::from_shared(addr) else {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            let Ok(channel) = ep.connect().await else {
+                errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let mut client =
+                RagGatewayClient::with_interceptor(channel, ApiKeyInterceptor { api_key });
             loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                 if i >= total_requests {
