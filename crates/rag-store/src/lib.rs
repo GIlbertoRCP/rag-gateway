@@ -11,6 +11,26 @@ use uuid::Uuid;
 const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
 const MULTI_TENANCY_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0002_multi_tenancy.sql");
+const METADATA_GIN_MIGRATION_SQL: &str = include_str!("../../../migrations/0003_metadata_gin.sql");
+
+#[derive(Debug, Clone)]
+pub struct ModeAuditSummary {
+    pub retrieval_mode: String,
+    pub audited_count: u64,
+    pub avg_faithfulness: f64,
+    pub avg_citation_coverage: f64,
+    pub total_unsupported_claims: u64,
+    pub total_claims: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TenantAuditSummary {
+    pub tenant_id: String,
+    pub total_audited: u64,
+    pub overall_avg_faithfulness: f64,
+    pub overall_avg_citation_coverage: f64,
+    pub by_mode: Vec<ModeAuditSummary>,
+}
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -74,6 +94,12 @@ impl PgStore {
             .await
             .map_err(|e| {
                 RagError::Database(format!("failed to run multi-tenancy migration: {e}"))
+            })?;
+        sqlx::raw_sql(METADATA_GIN_MIGRATION_SQL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                RagError::Database(format!("failed to run metadata GIN migration: {e}"))
             })?;
         Ok(())
     }
@@ -159,6 +185,7 @@ impl PgStore {
         tenant_id: &str,
         query: &str,
         top_k: usize,
+        metadata_filter: Option<&JsonValue>,
     ) -> RagResult<Vec<RetrievedChunk>> {
         let tsquery = build_or_tsquery(query);
         if tsquery.is_empty() {
@@ -179,12 +206,14 @@ impl PgStore {
              JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
              WHERE c.tenant_id = $1
                AND c.content_tsv @@ to_tsquery('english', $2)
+               AND ($4::jsonb IS NULL OR d.metadata @> $4::jsonb)
              ORDER BY bm25_score DESC, c.id ASC
              LIMIT $3",
         )
         .bind(tenant_id)
         .bind(&tsquery)
         .bind(top_k as i64)
+        .bind(metadata_filter)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| RagError::Database(format!("bm25 search failed: {e}")))?;
@@ -216,6 +245,7 @@ impl PgStore {
         tenant_id: &str,
         embedding: &[f32],
         top_k: usize,
+        metadata_filter: Option<&JsonValue>,
     ) -> RagResult<Vec<RetrievedChunk>> {
         let vec_literal = vector_to_pg_literal(embedding);
 
@@ -232,12 +262,14 @@ impl PgStore {
              FROM chunks c
              JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
              WHERE c.tenant_id = $1
+               AND ($4::jsonb IS NULL OR d.metadata @> $4::jsonb)
              ORDER BY c.embedding <=> $2::vector ASC, c.id ASC
              LIMIT $3",
         )
         .bind(tenant_id)
         .bind(&vec_literal)
         .bind(top_k as i64)
+        .bind(metadata_filter)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| RagError::Database(format!("dense search failed: {e}")))?;
@@ -270,10 +302,13 @@ impl PgStore {
         query: &str,
         embedding: &[f32],
         params: HybridRrfParams,
+        metadata_filter: Option<&JsonValue>,
     ) -> RagResult<Vec<RetrievedChunk>> {
         let tsquery = build_or_tsquery(query);
         if tsquery.is_empty() {
-            return self.search_dense(tenant_id, embedding, params.top_k).await;
+            return self
+                .search_dense(tenant_id, embedding, params.top_k, metadata_filter)
+                .await;
         }
         let vec_literal = vector_to_pg_literal(embedding);
         let pool_limit = params.candidate_pool.max(params.top_k) as i64;
@@ -281,27 +316,31 @@ impl PgStore {
         let rows = sqlx::query(
             "WITH bm25_ranked AS (
                 SELECT
-                    id,
+                    c.id,
                     ROW_NUMBER() OVER (
-                        ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', $2), 32) DESC, id ASC
+                        ORDER BY ts_rank_cd(c.content_tsv, to_tsquery('english', $2), 32) DESC, c.id ASC
                     ) AS r_bm25,
-                    ts_rank_cd(content_tsv, to_tsquery('english', $2), 32)::double precision AS bm25_score
-                FROM chunks
-                WHERE tenant_id = $1
-                  AND content_tsv @@ to_tsquery('english', $2)
-                ORDER BY bm25_score DESC, id ASC
+                    ts_rank_cd(c.content_tsv, to_tsquery('english', $2), 32)::double precision AS bm25_score
+                FROM chunks c
+                JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
+                WHERE c.tenant_id = $1
+                  AND c.content_tsv @@ to_tsquery('english', $2)
+                  AND ($9::jsonb IS NULL OR d.metadata @> $9::jsonb)
+                ORDER BY bm25_score DESC, c.id ASC
                 LIMIT $4
             ),
             dense_ranked AS (
                 SELECT
-                    id,
+                    c.id,
                     ROW_NUMBER() OVER (
-                        ORDER BY embedding <=> $3::vector ASC, id ASC
+                        ORDER BY c.embedding <=> $3::vector ASC, c.id ASC
                     ) AS r_dense,
-                    (1.0 - (embedding <=> $3::vector))::double precision AS dense_score
-                FROM chunks
-                WHERE tenant_id = $1
-                ORDER BY embedding <=> $3::vector ASC, id ASC
+                    (1.0 - (c.embedding <=> $3::vector))::double precision AS dense_score
+                FROM chunks c
+                JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
+                WHERE c.tenant_id = $1
+                  AND ($9::jsonb IS NULL OR d.metadata @> $9::jsonb)
+                ORDER BY c.embedding <=> $3::vector ASC, c.id ASC
                 LIMIT $4
             ),
             fused AS (
@@ -339,6 +378,7 @@ impl PgStore {
         .bind(params.bm25_weight)
         .bind(params.dense_weight)
         .bind(params.top_k as i64)
+        .bind(metadata_filter)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| RagError::Database(format!("hybrid_rrf search failed: {e}")))?;
@@ -432,6 +472,66 @@ impl PgStore {
             .await
             .map_err(|e| RagError::Database(format!("count audit_results failed: {e}")))?;
         Ok(row.get("cnt"))
+    }
+
+    /// Aggregates async faithfulness and citation-coverage audit results per retrieval mode for `tenant_id`.
+    pub async fn audit_summary_by_tenant(&self, tenant_id: &str) -> RagResult<TenantAuditSummary> {
+        let rows = sqlx::query(
+            "SELECT
+                retrieval_mode,
+                COUNT(*)::bigint AS audited_count,
+                COALESCE(AVG(faithfulness_score), 0.0)::double precision AS avg_faithfulness,
+                COALESCE(AVG(citation_coverage_score), 0.0)::double precision AS avg_citation_coverage,
+                COALESCE(SUM(unsupported_claims), 0)::bigint AS total_unsupported_claims,
+                COALESCE(SUM(total_claims), 0)::bigint AS total_claims
+             FROM audit_results
+             WHERE tenant_id = $1
+             GROUP BY retrieval_mode
+             ORDER BY retrieval_mode ASC",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagError::Database(format!("audit_summary_by_tenant failed: {e}")))?;
+
+        let mut by_mode = Vec::with_capacity(rows.len());
+        let mut total_audited = 0u64;
+        let mut weighted_faith = 0.0_f64;
+        let mut weighted_cov = 0.0_f64;
+
+        for r in rows {
+            let cnt = r.get::<i64, _>("audited_count").max(0) as u64;
+            let avg_f: f64 = r.get("avg_faithfulness");
+            let avg_c: f64 = r.get("avg_citation_coverage");
+            total_audited += cnt;
+            weighted_faith += avg_f * cnt as f64;
+            weighted_cov += avg_c * cnt as f64;
+            by_mode.push(ModeAuditSummary {
+                retrieval_mode: r.get("retrieval_mode"),
+                audited_count: cnt,
+                avg_faithfulness: avg_f,
+                avg_citation_coverage: avg_c,
+                total_unsupported_claims: r.get::<i64, _>("total_unsupported_claims").max(0) as u64,
+                total_claims: r.get::<i64, _>("total_claims").max(0) as u64,
+            });
+        }
+
+        let (overall_avg_faithfulness, overall_avg_citation_coverage) = if total_audited == 0 {
+            (0.0, 0.0)
+        } else {
+            (
+                weighted_faith / total_audited as f64,
+                weighted_cov / total_audited as f64,
+            )
+        };
+
+        Ok(TenantAuditSummary {
+            tenant_id: tenant_id.to_string(),
+            total_audited,
+            overall_avg_faithfulness,
+            overall_avg_citation_coverage,
+            by_mode,
+        })
     }
 
     /// Deletes a single document and its chunks for `tenant_id`, returning `(docs_deleted, chunks_deleted)`.

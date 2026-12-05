@@ -21,6 +21,9 @@ service RagGateway {
   // Return live gateway metrics: cache hit rate, token savings, and per-stage latency percentiles.
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
 
+  // Return aggregated async faithfulness & citation-coverage audit stats scoped to a tenant.
+  rpc GetAuditSummary(GetAuditSummaryRequest) returns (GetAuditSummaryResponse);
+
   // Lightweight readiness check verifying Postgres and Redis connectivity.
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
 }
@@ -50,6 +53,8 @@ message QueryRequest {
   bool cache_read_only = 7;
   // Optional tenant namespace (may also be passed via `x-tenant-id` metadata header; defaults to "default").
   string tenant_id = 8;
+  // Optional structured JSONB metadata containment filter (e.g. {"department": "engineering"}).
+  map<string, string> metadata_filter = 9;
 }
 
 message RetrievedChunk {
@@ -220,6 +225,28 @@ message GetMetricsResponse {
 }
 
 message HealthCheckRequest {}
+
+message GetAuditSummaryRequest {
+  // Optional tenant namespace (may also be passed via `x-tenant-id` header; auto-bound for tenant keys).
+  string tenant_id = 1;
+}
+
+message ModeAuditStats {
+  string retrieval_mode = 1;
+  uint64 audited_count = 2;
+  double avg_faithfulness = 3;
+  double avg_citation_coverage = 4;
+  uint64 total_unsupported_claims = 5;
+  uint64 total_claims = 6;
+}
+
+message GetAuditSummaryResponse {
+  string tenant_id = 1;
+  uint64 total_audited = 2;
+  double overall_avg_faithfulness = 3;
+  double overall_avg_citation_coverage = 4;
+  repeated ModeAuditStats by_mode = 5;
+}
 
 message HealthCheckResponse {
   bool healthy = 1;

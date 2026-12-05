@@ -19,10 +19,11 @@ use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, 
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
 use rag_proto::v1::{
-    DeleteDocumentRequest, DeleteDocumentResponse, FinalSummary, GetMetricsRequest,
-    GetMetricsResponse, HealthCheckRequest, HealthCheckResponse, IngestRequest, IngestResponse,
-    PurgeTenantRequest, PurgeTenantResponse, QueryRequest, QueryResponse, QueryStreamEvent,
-    RetrievalMetadata, TokenDelta,
+    DeleteDocumentRequest, DeleteDocumentResponse, FinalSummary, GetAuditSummaryRequest,
+    GetAuditSummaryResponse, GetMetricsRequest, GetMetricsResponse, HealthCheckRequest,
+    HealthCheckResponse, IngestRequest, IngestResponse, ModeAuditStats, PurgeTenantRequest,
+    PurgeTenantResponse, QueryRequest, QueryResponse, QueryStreamEvent, RetrievalMetadata,
+    TokenDelta,
 };
 use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
 use rand::Rng;
@@ -263,11 +264,16 @@ impl RagGateway for GatewayService {
             .map_err(|e| Status::internal(e.to_string()))?;
         latencies.embed_ms = elapsed_ms(embed_start);
 
-        // Stage 2: Redis Stack Semantic Cache Lookup (unless bypassed).
+        // Stage 2: Redis Stack Semantic Cache Lookup (bypassed when requested or when metadata_filter is active).
+        let metadata_filter_json = (!body.metadata_filter.is_empty())
+            .then(|| serde_json::to_value(&body.metadata_filter).ok())
+            .flatten();
+        let effective_bypass_cache = body.bypass_cache || metadata_filter_json.is_some();
+
         let threshold_override = (body.cache_threshold_override > 0.0
             && body.cache_threshold_override <= 1.0)
             .then_some(body.cache_threshold_override);
-        if !body.bypass_cache {
+        if !effective_bypass_cache {
             let cache_start = Instant::now();
             if let Some(hit) = self
                 .lookup_cache_guarded(&tenant_id, &query_embedding, mode, threshold_override)
@@ -379,10 +385,24 @@ impl RagGateway for GatewayService {
         let retrieve_start = Instant::now();
         let candidate_pool = (top_k * self.cfg.candidate_pool_multiplier).max(15);
         let mut chunks = match mode {
-            RetrievalMode::Bm25 => self.store.search_bm25(&tenant_id, &query_text, top_k).await,
+            RetrievalMode::Bm25 => {
+                self.store
+                    .search_bm25(
+                        &tenant_id,
+                        &query_text,
+                        top_k,
+                        metadata_filter_json.as_ref(),
+                    )
+                    .await
+            }
             RetrievalMode::Dense => {
                 self.store
-                    .search_dense(&tenant_id, &query_embedding, top_k)
+                    .search_dense(
+                        &tenant_id,
+                        &query_embedding,
+                        top_k,
+                        metadata_filter_json.as_ref(),
+                    )
                     .await
             }
             RetrievalMode::HybridRrf => {
@@ -398,6 +418,7 @@ impl RagGateway for GatewayService {
                             bm25_weight: self.cfg.rrf_bm25_weight,
                             dense_weight: self.cfg.rrf_dense_weight,
                         },
+                        metadata_filter_json.as_ref(),
                     )
                     .await
             }
@@ -414,6 +435,7 @@ impl RagGateway for GatewayService {
                             bm25_weight: self.cfg.rrf_bm25_weight,
                             dense_weight: self.cfg.rrf_dense_weight,
                         },
+                        metadata_filter_json.as_ref(),
                     )
                     .await
             }
@@ -516,7 +538,7 @@ impl RagGateway for GatewayService {
         // Store cache entry synchronously only if not bypassing cache, so subsequent near-duplicate
         // requests immediately benefit; persist Postgres log -> then enqueue audit stream in background
         // (preserving the audit_results -> query_logs foreign key constraint).
-        if !body.bypass_cache && !body.cache_read_only {
+        if !effective_bypass_cache && !body.cache_read_only {
             self.store_cache_guarded(
                 &tenant_id,
                 &query_text,
@@ -629,12 +651,17 @@ impl RagGateway for GatewayService {
             };
             latencies.embed_ms = elapsed_ms(embed_start);
 
-            // Stage 2: Semantic cache check (+ polarity guard)
+            // Stage 2: Semantic cache check (+ polarity guard; bypassed when metadata_filter is active)
+            let metadata_filter_json = (!body.metadata_filter.is_empty())
+                .then(|| serde_json::to_value(&body.metadata_filter).ok())
+                .flatten();
+            let effective_bypass_cache = body.bypass_cache || metadata_filter_json.is_some();
+
             let threshold_override = (body.cache_threshold_override > 0.0
                 && body.cache_threshold_override <= 1.0)
                 .then_some(body.cache_threshold_override);
 
-            if !body.bypass_cache {
+            if !effective_bypass_cache {
                 let cache_start = Instant::now();
                 if let Some(hit) = svc
                     .lookup_cache_guarded(&tenant_id, &query_embedding, mode, threshold_override)
@@ -716,10 +743,24 @@ impl RagGateway for GatewayService {
             let retrieve_start = Instant::now();
             let candidate_pool = (top_k * svc.cfg.candidate_pool_multiplier).max(15);
             let chunks_res = match mode {
-                RetrievalMode::Bm25 => svc.store.search_bm25(&tenant_id, &query_text, top_k).await,
+                RetrievalMode::Bm25 => {
+                    svc.store
+                        .search_bm25(
+                            &tenant_id,
+                            &query_text,
+                            top_k,
+                            metadata_filter_json.as_ref(),
+                        )
+                        .await
+                }
                 RetrievalMode::Dense => {
                     svc.store
-                        .search_dense(&tenant_id, &query_embedding, top_k)
+                        .search_dense(
+                            &tenant_id,
+                            &query_embedding,
+                            top_k,
+                            metadata_filter_json.as_ref(),
+                        )
                         .await
                 }
                 RetrievalMode::HybridRrf => {
@@ -735,6 +776,7 @@ impl RagGateway for GatewayService {
                                 bm25_weight: svc.cfg.rrf_bm25_weight,
                                 dense_weight: svc.cfg.rrf_dense_weight,
                             },
+                            metadata_filter_json.as_ref(),
                         )
                         .await
                 }
@@ -751,6 +793,7 @@ impl RagGateway for GatewayService {
                                 bm25_weight: svc.cfg.rrf_bm25_weight,
                                 dense_weight: svc.cfg.rrf_dense_weight,
                             },
+                            metadata_filter_json.as_ref(),
                         )
                         .await
                 }
@@ -889,7 +932,7 @@ impl RagGateway for GatewayService {
                 reranker_triggered,
             };
 
-            if !body.bypass_cache && !body.cache_read_only {
+            if !effective_bypass_cache && !body.cache_read_only {
                 svc.store_cache_guarded(
                     &tenant_id,
                     &query_text,
@@ -1130,6 +1173,39 @@ impl RagGateway for GatewayService {
         let mut snap = self.metrics.snapshot();
         snap.cache_circuit_state = self.cache_cb.state().as_str().to_string();
         Ok(Response::new(snap.to_proto()))
+    }
+
+    async fn get_audit_summary(
+        &self,
+        request: Request<GetAuditSummaryRequest>,
+    ) -> Result<Response<GetAuditSummaryResponse>, Status> {
+        let principal = self.authenticate_request(&request)?;
+        let tenant_id =
+            self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
+        let summary = self
+            .store
+            .audit_summary_by_tenant(&tenant_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(GetAuditSummaryResponse {
+            tenant_id: summary.tenant_id,
+            total_audited: summary.total_audited,
+            overall_avg_faithfulness: summary.overall_avg_faithfulness,
+            overall_avg_citation_coverage: summary.overall_avg_citation_coverage,
+            by_mode: summary
+                .by_mode
+                .into_iter()
+                .map(|m| ModeAuditStats {
+                    retrieval_mode: m.retrieval_mode,
+                    audited_count: m.audited_count,
+                    avg_faithfulness: m.avg_faithfulness,
+                    avg_citation_coverage: m.avg_citation_coverage,
+                    total_unsupported_claims: m.total_unsupported_claims,
+                    total_claims: m.total_claims,
+                })
+                .collect(),
+        }))
     }
 
     async fn health_check(

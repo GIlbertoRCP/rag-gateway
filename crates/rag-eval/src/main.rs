@@ -283,6 +283,7 @@ async fn evaluate_mode(
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
                 tenant_id: String::new(),
+                metadata_filter: HashMap::new(),
             })
             .await?
             .into_inner();
@@ -396,6 +397,7 @@ async fn evaluate_semantic_cache(
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
                 tenant_id: String::new(),
+                metadata_filter: HashMap::new(),
             })
             .await?;
         let _ = cold_hist.record((t0.elapsed().as_micros() as u64).clamp(1, 60_000_000));
@@ -415,6 +417,7 @@ async fn evaluate_semantic_cache(
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
                 tenant_id: String::new(),
+                metadata_filter: HashMap::new(),
             })
             .await?
             .into_inner();
@@ -812,6 +815,7 @@ async fn run_cache_threshold_sweep(
                 cache_threshold_override: 0.9999,
                 cache_read_only: false,
                 tenant_id: String::new(),
+                metadata_filter: HashMap::new(),
             })
             .await?;
     }
@@ -840,6 +844,7 @@ async fn run_cache_threshold_sweep(
                     cache_threshold_override: tau,
                     cache_read_only: true,
                     tenant_id: String::new(),
+                    metadata_filter: HashMap::new(),
                 })
                 .await?
                 .into_inner();

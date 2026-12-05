@@ -14,8 +14,8 @@ use rag_core::RetrievalMode;
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_client::RagGatewayClient;
 use rag_proto::v1::{
-    DeleteDocumentRequest, DocumentInput, GetMetricsRequest, HealthCheckRequest, IngestRequest,
-    PurgeTenantRequest, QueryRequest,
+    DeleteDocumentRequest, DocumentInput, GetAuditSummaryRequest, GetMetricsRequest,
+    HealthCheckRequest, IngestRequest, PurgeTenantRequest, QueryRequest,
 };
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
@@ -94,6 +94,9 @@ enum Commands {
         client_id: String,
         #[arg(short = 't', long, default_value = "")]
         tenant: String,
+        /// Repeatable JSONB metadata filter (`--filter department=engineering --filter year=2025`)
+        #[arg(long = "filter")]
+        filters: Vec<String>,
         /// Use server-streaming QueryStream RPC (prints retrieved sources first, then streamed tokens + TTFT)
         #[arg(long, default_value_t = false)]
         stream: bool,
@@ -101,6 +104,12 @@ enum Commands {
 
     /// Display live cache hit rate, token savings, and per-stage latency percentiles
     Metrics,
+
+    /// Inspect aggregated async faithfulness & citation-coverage audit results for a tenant
+    Audits {
+        #[arg(short = 't', long, default_value = "")]
+        tenant: String,
+    },
 
     /// Delete a single document (and its chunks) for a tenant and invalidate that tenant's cache
     DeleteDoc {
@@ -147,6 +156,8 @@ struct RawJsonlDoc {
     title: String,
     #[serde(alias = "text")]
     content: String,
+    #[serde(default)]
+    metadata: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -218,7 +229,7 @@ async fn main() -> Result<()> {
                     doc_id: raw.doc_id,
                     title: raw.title,
                     content: raw.content,
-                    metadata: HashMap::new(),
+                    metadata: raw.metadata,
                 });
 
                 if batch.len() >= batch_size {
@@ -264,9 +275,17 @@ async fn main() -> Result<()> {
             header_mode,
             client_id,
             tenant,
+            filters,
             stream,
         } => {
             let parsed_mode = RetrievalMode::from_str(&mode).map_err(anyhow::Error::msg)?;
+            let mut metadata_filter = HashMap::new();
+            for raw in filters {
+                let Some((k, v)) = raw.split_once('=') else {
+                    anyhow::bail!("invalid --filter '{raw}'; expected key=value");
+                };
+                metadata_filter.insert(k.trim().to_string(), v.trim().to_string());
+            }
             let mut req = Request::new(QueryRequest {
                 query,
                 retrieval_mode: if header_mode {
@@ -280,6 +299,7 @@ async fn main() -> Result<()> {
                 cache_threshold_override: 0.0,
                 cache_read_only: false,
                 tenant_id: tenant,
+                metadata_filter,
             });
             if header_mode {
                 req.metadata_mut().insert(
@@ -443,6 +463,43 @@ async fn main() -> Result<()> {
                 resp.query_logs_deleted,
                 resp.cache_entries_invalidated
             );
+        }
+
+        Commands::Audits { tenant } => {
+            let resp = client
+                .get_audit_summary(GetAuditSummaryRequest { tenant_id: tenant })
+                .await?
+                .into_inner();
+            println!(
+                "=== rag-worker Async Faithfulness Audit Summary (tenant='{}') ===",
+                resp.tenant_id
+            );
+            println!("Total Audited Samples  : {}", resp.total_audited);
+            println!(
+                "Overall Faithfulness   : {:.3}",
+                resp.overall_avg_faithfulness
+            );
+            println!(
+                "Overall Citation Cov.  : {:.3}",
+                resp.overall_avg_citation_coverage
+            );
+            if !resp.by_mode.is_empty() {
+                println!(
+                    "\n  {:<16} {:>8} {:>13} {:>12} {:>18}",
+                    "Mode", "Samples", "Faithfulness", "CitationCov", "Unsupported/Total"
+                );
+                for m in &resp.by_mode {
+                    println!(
+                        "  {:<16} {:>8} {:>13.3} {:>12.3} {:>10}/{:<7}",
+                        m.retrieval_mode,
+                        m.audited_count,
+                        m.avg_faithfulness,
+                        m.avg_citation_coverage,
+                        m.total_unsupported_claims,
+                        m.total_claims
+                    );
+                }
+            }
         }
 
         Commands::Metrics => {
@@ -642,6 +699,7 @@ async fn run_load_bench(cfg: BenchConfig) -> Result<()> {
                         cache_threshold_override: 0.0,
                         cache_read_only: false,
                         tenant_id: tenant_id.clone(),
+                        metadata_filter: HashMap::new(),
                     })
                     .await;
 
