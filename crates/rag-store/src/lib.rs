@@ -616,8 +616,13 @@ pub fn vector_to_pg_literal(vec: &[f32]) -> String {
     out
 }
 
+/// Maximum OR-chained terms passed to PostgreSQL `to_tsquery` to prevent O(N*|Q|)
+/// `ts_rank_cd` blowup on paragraph-length queries (e.g., BEIR ArguAna, pasted logs).
+const MAX_FTS_QUERY_TERMS: usize = 16;
+
 /// Converts a natural-language query into a syntax-safe PostgreSQL OR-based tsquery string
 /// (matching BM25-style partial overlap while avoiding strict-AND zero-hit failures).
+/// Long queries are capped to the top `MAX_FTS_QUERY_TERMS` longest (most specific) tokens.
 pub fn build_or_tsquery(query: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut terms = Vec::new();
@@ -629,6 +634,19 @@ pub fn build_or_tsquery(query: &str) -> String {
         if seen.insert(lower.clone()) {
             terms.push(lower);
         }
+    }
+    if terms.len() > MAX_FTS_QUERY_TERMS {
+        // Select the longest (highest-specificity) terms as a fast, zero-IO IDF proxy
+        // while preserving original order among selected terms.
+        let mut indexed: Vec<(usize, usize)> = terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.len()))
+            .collect();
+        indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        indexed.truncate(MAX_FTS_QUERY_TERMS);
+        indexed.sort_by_key(|(i, _)| *i);
+        terms = indexed.into_iter().map(|(i, _)| terms[i].clone()).collect();
     }
     terms.join(" | ")
 }
@@ -697,5 +715,15 @@ mod tests {
     fn test_build_or_tsquery_sanitizes_punctuation() {
         let q = build_or_tsquery("How does pgvector's HNSW index compare to BM25? (2025!)");
         assert_eq!(q, "pgvector | hnsw | index | compare | to | bm25 | 2025");
+    }
+
+    #[test]
+    fn test_build_or_tsquery_caps_long_paragraph_queries() {
+        let long = (0..40)
+            .map(|i| format!("token{i:02}word"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let q = build_or_tsquery(&long);
+        assert_eq!(q.split(" | ").count(), MAX_FTS_QUERY_TERMS);
     }
 }

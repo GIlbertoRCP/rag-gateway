@@ -153,6 +153,19 @@ Compiled with `ENABLE_ONNX=true` (`--features rag-gateway/onnx`), running transf
 
 - **Zero-Shot Transfer Confirmed:** Without retuning a single weight or threshold, `hybrid_adaptive` won **#1 across every retrieval metric on both BEIR domains** (`SciFact`: `0.766` R@5 / `0.699` MRR@10; `NFCorpus`: `0.334` nDCG@10 / `0.334` P@5 / `0.568` MRR@10), automatically adapting its rerank rate from `53.0%` (sharp single-claim SciFact) to `89.8%` (broad multi-doc NFCorpus).
 
+**3rd BEIR Domain Stress Test — BEIR ArguAna Counter-Argument Retrieval (8,674 Docs, 200 Paragraph Queries)** ([`beir_arguana_adaptive_report.md`](eval/reports/beir_arguana_adaptive_report.md)):
+
+| Mode | **nDCG@10** | **Recall@5** | MRR@10 | Rerank % | p50 (ms) | p95 (ms) |
+|------|------------:|-------------:|-------:|---------:|---------:|---------:|
+| `bm25` | 0.031 | 0.060 | 0.021 | 0.0% | **131.71** | **189.18** |
+| **`dense` (`bge-small-en-v1.5`)** | **0.332** | **0.600** | **0.242** | 0.0% | 524.03 | 546.82 |
+| `hybrid_rrf` (weighted `0.25/0.75`) | 0.248 | 0.460 | 0.177 | 0.0% | 409.34 | 487.68 |
+| `hybrid_rerank` (always-on `jina-turbo`) | 0.314 | 0.575 | 0.226 | 100.0% | 1119.23 | 1556.48 |
+| `hybrid_adaptive` (confidence-gated) | 0.256 | 0.475 | 0.182 | 5.5% | 443.90 | 870.91 |
+
+- **When NOT to Use Hybrid RRF or Reranking (Core Audit Finding):** On 150-word counter-argument paragraphs, lexical `bm25` collapses (`0.031` nDCG@10), so fusing it into RRF *degrades* `dense` (`0.332 -> 0.248`) and prevents even always-on cross-encoder reranking (`0.314` at `1,556 ms` p95) from beating pure **`dense`** (`0.332` nDCG@10, `0.600` R@5, **2.85x faster**). Warm Redis semantic cache cut p95 by **6.65x** (`558.08 ms -> 83.97 ms`).
+- **Long-Query SQL Optimization (`MAX_FTS_QUERY_TERMS=16`):** Benchmarking ArguAna exposed `2.1s–3.6s` PostgreSQL `ts_rank_cd` slow queries on 100+-term OR queries; capping `build_or_tsquery` to the top 16 longest (highest-specificity) tokens cut `bm25` latency **~18x** down to `131.71 ms` p50 without affecting short queries.
+
 **ONNX Runtime Session Pooling vs. CPU Thread Oversubscription Study (`hybrid_rerank`, `concurrency=8`, 16 CPU cores):**
 - Adding an async semaphore-backed `SessionPool<T>` (`crates/rag-ml/src/pool.rs`) and benchmarking `pool=1` vs `pool=2` vs `pool=4` empirically revealed classic ONNX Runtime intra-op thread oversubscription: because `fastembed` spawns full-width `num_cpus` (`16`) threads per session, `pool=2` (`2.3 req/s`, `3.99s` p95) and `pool=4` (`2.2 req/s`, `4.55s` p95) suffered **-26% to -29% retrograde scaling** vs. `pool=1` (`3.1 req/s`, `2.84s` p95). Accordingly, single-node CPU defaults stay at `pool=1` while `ONNX_*_POOL_SIZE` remains configurable for multi-GPU/bounded-thread deployments.
 
@@ -203,6 +216,7 @@ Every ingestion, retrieval, cache lookup, rate-limit bucket, and async audit is 
 - **Live Async Audit Inspection (`GetAuditSummary`, `ragctl audits`):** Tenant-scoped gRPC aggregation over `rag-worker`'s PostgreSQL `audit_results` table reporting per-mode sample counts, average faithfulness, citation coverage, and unsupported-claim totals (`4,172` live audited samples on `default`: `0.916` avg faithfulness, `0.997` avg citation coverage across all 5 retrieval modes).
 - **Zero-Framework Prometheus `/metrics` Exporter (`METRICS_BIND_ADDR=0.0.0.0:9090`):** Pure `tokio::net::TcpListener` HTTP/1.1 listener serving `GET /metrics` (`text/plain; version=0.0.4`) and `GET /healthz` with live request, semantic cache hit/savings, adaptive-rerank, circuit-breaker state, and per-stage HDR latency percentiles (`embed`, `cache`, `retrieve`, `rerank`, `generate`, `ttft`, `total`).
 - **Automated 9-Check CI End-to-End Test Suite ([`scripts/e2e_test.sh`](scripts/e2e_test.sh), [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs on every push/PR against live PostgreSQL (`pgvector:pg16`) and Redis Stack containers verifying health probes, auth rejection, anti-spoofing, multi-tenant SQL + HNSW cache isolation, JSONB metadata filtering, HTTP/2 `QueryStream` TTFT, `DeleteDocument` targeted cache invalidation, `rag-worker` async audits, Prometheus `/metrics`, and GDPR `PurgeTenant` cleanup.
+- **Distributed Trace Correlation & Cloud-Native Deployment (`crates/rag-core/src/trace.rs`, [`k8s/`](k8s/kustomization.yaml), [`ops/prometheus/`](ops/prometheus/alerts.yml)):** Propagates W3C `traceparent` + `x-request-id` + `x-cache-status` across gRPC response headers, structured JSON logs, Redis Streams `AuditEvent`, and `rag-worker`. Includes Kustomize manifests (`StatefulSet`, `Deployment`, `HPA`, `PodDisruptionBudget`, Downward-API consumer naming) and Prometheus SLO alerting rules (`RagGatewayRedisCircuitOpen`, `RagGatewayHighP95Latency`, `RagGatewayHighRateLimitRejections`, `RagGatewayLowCacheHitRate`).
 
 ---
 

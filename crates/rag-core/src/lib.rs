@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod metrics;
 pub mod ratelimit;
+pub mod trace;
 pub mod types;
 
 pub use auth::{AuthError, AuthPolicy, Principal};
@@ -15,4 +16,5 @@ pub use config::GatewayConfig;
 pub use error::{RagError, RagResult};
 pub use metrics::{LatencySnapshot, MetricsRegistry, MetricsSnapshot};
 pub use ratelimit::TokenBucketLimiter;
+pub use trace::TraceContext;
 pub use types::*;

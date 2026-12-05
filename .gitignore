@@ -4,6 +4,8 @@
 eval/reports/*.tmp
 eval/datasets/scifact/
 eval/datasets/nfcorpus/
+eval/datasets/arguana/
 eval/datasets/fiqa/
 eval/datasets/*.zip
+k8s/secret.yaml
 .fastembed_cache/

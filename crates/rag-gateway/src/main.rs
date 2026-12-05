@@ -13,7 +13,7 @@ use rag_core::citation::verify_citations;
 use rag_core::{
     should_trigger_adaptive_rerank, AuditEvent, AuthError, AuthPolicy, CachedAnswer,
     CircuitBreaker, GatewayConfig, MetricsRegistry, Principal, RetrievalMode, StageLatenciesMs,
-    TokenBucketLimiter, TokenUsage,
+    TokenBucketLimiter, TokenUsage, TraceContext,
 };
 use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, Reranker};
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
@@ -30,6 +30,7 @@ use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tracing_subscriber::EnvFilter;
@@ -50,6 +51,32 @@ struct GatewayService {
 }
 
 impl GatewayService {
+    fn resolve_trace_context<T>(req: &Request<T>) -> TraceContext {
+        let incoming = req
+            .metadata()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok());
+        TraceContext::from_traceparent_or_new(incoming)
+    }
+
+    fn attach_trace_headers<T>(
+        resp: &mut Response<T>,
+        trace: &TraceContext,
+        request_id: Uuid,
+        cache_status: Option<&'static str>,
+    ) {
+        if let Ok(val) = MetadataValue::try_from(trace.to_traceparent().as_str()) {
+            resp.metadata_mut().insert("traceparent", val);
+        }
+        if let Ok(val) = MetadataValue::try_from(request_id.to_string().as_str()) {
+            resp.metadata_mut().insert("x-request-id", val);
+        }
+        if let Some(cs) = cache_status {
+            resp.metadata_mut()
+                .insert("x-cache-status", MetadataValue::from_static(cs));
+        }
+    }
+
     fn resolve_mode(&self, req: &Request<QueryRequest>) -> Result<RetrievalMode, Status> {
         // Header `x-retrieval-mode` takes precedence when explicitly supplied.
         if let Some(raw_hdr) = req.metadata().get("x-retrieval-mode") {
@@ -227,6 +254,7 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<QueryResponse>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
+        let trace = Self::resolve_trace_context(&request);
         let principal = self.authenticate_request(&request)?;
         let tenant_id =
             self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
@@ -347,6 +375,8 @@ impl RagGateway for GatewayService {
 
                     tracing::info!(
                         %request_id,
+                        trace_id = %trace.trace_id,
+                        %tenant_id,
                         %client_id,
                         mode = %mode,
                         cache_hit = true,
@@ -355,7 +385,7 @@ impl RagGateway for GatewayService {
                         "Served query from Redis semantic cache"
                     );
 
-                    return Ok(Response::new(QueryResponse {
+                    let mut resp = Response::new(QueryResponse {
                         request_id: request_id.to_string(),
                         answer: hit.answer.answer,
                         retrieval_mode_used: mode.to_proto() as i32,
@@ -374,7 +404,9 @@ impl RagGateway for GatewayService {
                         token_usage: Some(TokenUsage::default().to_proto()),
                         sampled_for_audit: false,
                         reranker_triggered: hit.answer.reranker_triggered,
-                    }));
+                    });
+                    Self::attach_trace_headers(&mut resp, &trace, request_id, Some("HIT"));
+                    return Ok(resp);
                 }
             } else {
                 latencies.cache_ms = elapsed_ms(cache_start);
@@ -552,6 +584,7 @@ impl RagGateway for GatewayService {
         let audit_event = sampled_for_audit.then(|| AuditEvent {
             request_id,
             tenant_id: tenant_id.clone(),
+            trace_id: trace.trace_id.clone(),
             query: query_text.clone(),
             retrieval_mode: mode,
             answer: generation.answer.clone(),
@@ -575,6 +608,8 @@ impl RagGateway for GatewayService {
 
         tracing::info!(
             %request_id,
+            trace_id = %trace.trace_id,
+            %tenant_id,
             %client_id,
             mode = %mode,
             cache_hit = false,
@@ -584,7 +619,7 @@ impl RagGateway for GatewayService {
             "Completed RAG query"
         );
 
-        Ok(Response::new(QueryResponse {
+        let mut resp = Response::new(QueryResponse {
             request_id: request_id.to_string(),
             answer: generation.answer,
             retrieval_mode_used: mode.to_proto() as i32,
@@ -598,7 +633,18 @@ impl RagGateway for GatewayService {
             token_usage: Some(generation.token_usage.to_proto()),
             sampled_for_audit,
             reranker_triggered,
-        }))
+        });
+        Self::attach_trace_headers(
+            &mut resp,
+            &trace,
+            request_id,
+            Some(if effective_bypass_cache {
+                "BYPASS"
+            } else {
+                "MISS"
+            }),
+        );
+        Ok(resp)
     }
 
     type QueryStreamStream = ReceiverStream<Result<QueryStreamEvent, Status>>;
@@ -609,6 +655,7 @@ impl RagGateway for GatewayService {
     ) -> Result<Response<Self::QueryStreamStream>, Status> {
         let total_start = Instant::now();
         let request_id = Uuid::new_v4();
+        let trace = Self::resolve_trace_context(&request);
         let principal = self.authenticate_request(&request)?;
         let tenant_id =
             self.authorize_tenant(&request, &request.get_ref().tenant_id, &principal)?;
@@ -636,6 +683,7 @@ impl RagGateway for GatewayService {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<QueryStreamEvent, Status>>(32);
         let svc = self.clone();
+        let trace_for_stream = trace.clone();
 
         tokio::spawn(async move {
             let mut latencies = StageLatenciesMs::default();
@@ -969,6 +1017,7 @@ impl RagGateway for GatewayService {
             let audit_event = sampled_for_audit.then_some(AuditEvent {
                 request_id,
                 tenant_id,
+                trace_id: trace_for_stream.trace_id,
                 query: query_text,
                 retrieval_mode: mode,
                 answer: generation.answer,
@@ -1000,7 +1049,9 @@ impl RagGateway for GatewayService {
                 .await;
         });
 
-        Ok(Response::new(ReceiverStream::new(rx)))
+        let mut resp = Response::new(ReceiverStream::new(rx));
+        Self::attach_trace_headers(&mut resp, &trace, request_id, None);
+        Ok(resp)
     }
 
     async fn ingest(

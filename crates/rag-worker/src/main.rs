@@ -146,6 +146,8 @@ async fn process_message(
                 Ok(()) => {
                     tracing::info!(
                         %req_id,
+                        tenant_id = %rec.tenant_id,
+                        trace_id = %msg.event.trace_id,
                         mode = %rec.retrieval_mode,
                         faithfulness = rec.faithfulness_score,
                         citation_coverage = rec.citation_coverage_score,

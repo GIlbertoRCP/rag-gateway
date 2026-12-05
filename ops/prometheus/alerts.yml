@@ -1,0 +1,38 @@
+groups:
+  - name: rag-gateway-slo
+    rules:
+      - alert: RagGatewayRedisCircuitOpen
+        expr: rag_gateway_cache_circuit_state{state="open"} == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "rag-gateway Redis semantic cache circuit breaker is OPEN"
+          description: "rag-gateway is serving fail-open directly from PostgreSQL because Redis failed or timed out."
+
+      - alert: RagGatewayHighP95Latency
+        expr: rag_gateway_stage_latency_ms{stage="total",quantile="0.95"} > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "rag-gateway p95 total latency exceeded 500 ms"
+          description: "End-to-end p95 latency is {{ $value }} ms (check adaptive rerank trigger rate and Postgres HNSW load)."
+
+      - alert: RagGatewayHighRateLimitRejections
+        expr: rate(rag_gateway_rate_limited_total[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "rag-gateway per-tenant rate limiter rejecting >5 req/s"
+          description: "One or more tenant:client buckets are hitting token-bucket capacity."
+
+      - alert: RagGatewayLowCacheHitRate
+        expr: rag_gateway_cache_hit_rate < 0.25 and rag_gateway_requests_total > 100
+        for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "rag-gateway semantic cache hit rate below 25%"
+          description: "Current hit rate is {{ $value }}; inspect SEMANTIC_CACHE_THRESHOLD or TTL."

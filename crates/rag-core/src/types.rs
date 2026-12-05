@@ -256,6 +256,8 @@ pub struct AuditEvent {
     pub request_id: Uuid,
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
+    #[serde(default)]
+    pub trace_id: String,
     pub query: String,
     pub retrieval_mode: RetrievalMode,
     pub answer: String,
