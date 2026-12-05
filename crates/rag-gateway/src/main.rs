@@ -19,8 +19,9 @@ use rag_ml::{build_embedder, build_llm, build_reranker, Embedder, LlmGenerator, 
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_server::{RagGateway, RagGatewayServer};
 use rag_proto::v1::{
-    FinalSummary, GetMetricsRequest, GetMetricsResponse, HealthCheckRequest, HealthCheckResponse,
-    IngestRequest, IngestResponse, QueryRequest, QueryResponse, QueryStreamEvent,
+    DeleteDocumentRequest, DeleteDocumentResponse, FinalSummary, GetMetricsRequest,
+    GetMetricsResponse, HealthCheckRequest, HealthCheckResponse, IngestRequest, IngestResponse,
+    PurgeTenantRequest, PurgeTenantResponse, QueryRequest, QueryResponse, QueryStreamEvent,
     RetrievalMetadata, TokenDelta,
 };
 use rag_store::{HybridRrfParams, PgStore, QueryLogInsert};
@@ -163,6 +164,29 @@ impl GatewayService {
                     circuit_state = self.cache_cb.state().as_str(),
                     "Redis semantic cache store timed out"
                 );
+            }
+        }
+    }
+
+    async fn invalidate_tenant_cache_guarded(&self, tenant_id: &str) -> u64 {
+        if !self.cache_cb.allow_request() {
+            return 0;
+        }
+        let timeout = Duration::from_millis(self.cfg.cache_op_timeout_ms.max(500));
+        match tokio::time::timeout(timeout, self.cache.invalidate_tenant_cache(tenant_id)).await {
+            Ok(Ok(count)) => {
+                self.cache_cb.record_success();
+                count
+            }
+            Ok(Err(e)) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(%tenant_id, "Tenant cache invalidation failed: {e}");
+                0
+            }
+            Err(_) => {
+                self.cache_cb.record_failure();
+                tracing::warn!(%tenant_id, "Tenant cache invalidation timed out");
+                0
             }
         }
     }
@@ -964,10 +988,19 @@ impl RagGateway for GatewayService {
             chunks_indexed += inserted as u32;
         }
 
+        // Invalidate this tenant's semantic cache when documents are added/updated so stale answers are never served.
+        let invalidated = if docs_ingested > 0 {
+            self.invalidate_tenant_cache_guarded(&tenant_id).await
+        } else {
+            0
+        };
+
         let elapsed = elapsed_ms(start);
         tracing::info!(
+            %tenant_id,
             docs_ingested,
             chunks_indexed,
+            cache_entries_invalidated = invalidated,
             elapsed_ms = elapsed,
             "Completed document ingestion"
         );
@@ -976,6 +1009,81 @@ impl RagGateway for GatewayService {
             documents_ingested: docs_ingested,
             chunks_indexed,
             elapsed_ms: elapsed,
+        }))
+    }
+
+    async fn delete_document(
+        &self,
+        request: Request<DeleteDocumentRequest>,
+    ) -> Result<Response<DeleteDocumentResponse>, Status> {
+        let tenant_id = Self::resolve_tenant_id(&request, &request.get_ref().tenant_id)?;
+        let doc_id = request.into_inner().doc_id.trim().to_string();
+        if doc_id.is_empty() {
+            return Err(Status::invalid_argument("doc_id must not be empty"));
+        }
+
+        let (docs_deleted, chunks_deleted) = self
+            .store
+            .delete_document(&tenant_id, &doc_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let cache_entries_invalidated = if docs_deleted > 0 {
+            self.invalidate_tenant_cache_guarded(&tenant_id).await
+        } else {
+            0
+        };
+
+        tracing::info!(
+            %tenant_id,
+            %doc_id,
+            deleted = docs_deleted > 0,
+            chunks_deleted,
+            cache_entries_invalidated,
+            "Completed document deletion"
+        );
+
+        Ok(Response::new(DeleteDocumentResponse {
+            deleted: docs_deleted > 0,
+            chunks_deleted,
+            cache_entries_invalidated,
+        }))
+    }
+
+    async fn purge_tenant(
+        &self,
+        request: Request<PurgeTenantRequest>,
+    ) -> Result<Response<PurgeTenantResponse>, Status> {
+        let raw_tenant = request.get_ref().tenant_id.trim();
+        if raw_tenant.is_empty() {
+            return Err(Status::invalid_argument(
+                "tenant_id must be explicitly specified for PurgeTenant",
+            ));
+        }
+        let tenant_id = Self::resolve_tenant_id(&request, raw_tenant)?;
+
+        let (documents_deleted, chunks_deleted, query_logs_deleted) = self
+            .store
+            .purge_tenant(&tenant_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let cache_entries_invalidated = self.invalidate_tenant_cache_guarded(&tenant_id).await;
+
+        tracing::info!(
+            %tenant_id,
+            documents_deleted,
+            chunks_deleted,
+            query_logs_deleted,
+            cache_entries_invalidated,
+            "Completed GDPR tenant purge"
+        );
+
+        Ok(Response::new(PurgeTenantResponse {
+            documents_deleted,
+            chunks_deleted,
+            query_logs_deleted,
+            cache_entries_invalidated,
         }))
     }
 

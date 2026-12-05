@@ -433,6 +433,73 @@ impl PgStore {
             .map_err(|e| RagError::Database(format!("count audit_results failed: {e}")))?;
         Ok(row.get("cnt"))
     }
+
+    /// Deletes a single document and its chunks for `tenant_id`, returning `(docs_deleted, chunks_deleted)`.
+    pub async fn delete_document(&self, tenant_id: &str, doc_id: &str) -> RagResult<(u64, u64)> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RagError::Database(format!("begin tx failed: {e}")))?;
+
+        let chunks_res = sqlx::query("DELETE FROM chunks WHERE tenant_id = $1 AND doc_id = $2")
+            .bind(tenant_id)
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("delete chunks failed: {e}")))?;
+
+        let docs_res = sqlx::query("DELETE FROM documents WHERE tenant_id = $1 AND doc_id = $2")
+            .bind(tenant_id)
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("delete document failed: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RagError::Database(format!("commit tx failed: {e}")))?;
+
+        Ok((docs_res.rows_affected(), chunks_res.rows_affected()))
+    }
+
+    /// Erases all documents, chunks, query logs, and cascaded audit results for `tenant_id`.
+    /// Returns `(docs_deleted, chunks_deleted, query_logs_deleted)`.
+    pub async fn purge_tenant(&self, tenant_id: &str) -> RagResult<(u64, u64, u64)> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RagError::Database(format!("begin tx failed: {e}")))?;
+
+        let chunks_res = sqlx::query("DELETE FROM chunks WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("purge tenant chunks failed: {e}")))?;
+
+        let docs_res = sqlx::query("DELETE FROM documents WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("purge tenant documents failed: {e}")))?;
+
+        let logs_res = sqlx::query("DELETE FROM query_logs WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagError::Database(format!("purge tenant query_logs failed: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RagError::Database(format!("commit tx failed: {e}")))?;
+
+        Ok((
+            docs_res.rows_affected(),
+            chunks_res.rows_affected(),
+            logs_res.rows_affected(),
+        ))
+    }
 }
 
 pub fn vector_to_pg_literal(vec: &[f32]) -> String {

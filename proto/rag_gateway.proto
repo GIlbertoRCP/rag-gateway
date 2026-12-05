@@ -12,6 +12,12 @@ service RagGateway {
   // Ingest one or more documents: chunk, embed, and index in PostgreSQL (pgvector + tsvector).
   rpc Ingest(IngestRequest) returns (IngestResponse);
 
+  // Delete a single document (and its chunks) for a tenant and invalidate that tenant's semantic cache.
+  rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
+
+  // Purge all documents, chunks, query logs, audits, and cached entries for a tenant (GDPR erasure).
+  rpc PurgeTenant(PurgeTenantRequest) returns (PurgeTenantResponse);
+
   // Return live gateway metrics: cache hit rate, token savings, and per-stage latency percentiles.
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
 
@@ -155,6 +161,30 @@ message IngestResponse {
   uint32 documents_ingested = 1;
   uint32 chunks_indexed = 2;
   double elapsed_ms = 3;
+}
+
+message DeleteDocumentRequest {
+  string doc_id = 1;
+  // Optional tenant namespace (may also be passed via `x-tenant-id` header; defaults to "default").
+  string tenant_id = 2;
+}
+
+message DeleteDocumentResponse {
+  bool deleted = 1;
+  uint64 chunks_deleted = 2;
+  uint64 cache_entries_invalidated = 3;
+}
+
+message PurgeTenantRequest {
+  // Tenant namespace to erase (must be explicitly specified; cannot be empty).
+  string tenant_id = 1;
+}
+
+message PurgeTenantResponse {
+  uint64 documents_deleted = 1;
+  uint64 chunks_deleted = 2;
+  uint64 query_logs_deleted = 3;
+  uint64 cache_entries_invalidated = 4;
 }
 
 message GetMetricsRequest {}

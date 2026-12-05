@@ -236,6 +236,57 @@ impl RedisBackend {
         Ok(())
     }
 
+    /// Invalidates all semantic cache entries belonging strictly to `tenant_id` without affecting other tenants.
+    pub async fn invalidate_tenant_cache(&self, tenant_id: &str) -> RagResult<u64> {
+        let mut conn = self.conn.clone();
+        let filter = format!("@tenant_id:{{{}}}", escape_redis_tag(tenant_id));
+        let mut total_deleted = 0u64;
+
+        loop {
+            let val: Value = match redis::cmd("FT.SEARCH")
+                .arg(CACHE_INDEX_NAME)
+                .arg(&filter)
+                .arg("NOCONTENT")
+                .arg("LIMIT")
+                .arg(0)
+                .arg(1000)
+                .query_async(&mut conn)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if e.to_string().to_ascii_lowercase().contains("such index") => {
+                    return Ok(total_deleted);
+                }
+                Err(e) => {
+                    return Err(RagError::Cache(format!(
+                        "FT.SEARCH tenant cache invalidation failed: {e}"
+                    )));
+                }
+            };
+
+            let keys = parse_ft_search_nocontent_keys(&val);
+            if keys.is_empty() {
+                break;
+            }
+            let batch_len = keys.len();
+            let mut del_cmd = redis::cmd("DEL");
+            for k in &keys {
+                del_cmd.arg(k);
+            }
+            let deleted: u64 = del_cmd
+                .query_async(&mut conn)
+                .await
+                .map_err(|e| RagError::Cache(format!("DEL tenant cache keys failed: {e}")))?;
+            total_deleted += deleted;
+
+            if batch_len < 1000 {
+                break;
+            }
+        }
+
+        Ok(total_deleted)
+    }
+
     /// Publishes a sampled request onto the Redis Stream for async faithfulness auditing.
     pub async fn publish_audit_event(&self, event: &AuditEvent) -> RagResult<String> {
         let mut conn = self.conn.clone();
@@ -413,6 +464,17 @@ fn value_to_string(v: &Value) -> Option<String> {
     }
 }
 
+/// Parses RESP2 `FT.SEARCH ... NOCONTENT` array: `[total_count, key1, key2, ...]`.
+fn parse_ft_search_nocontent_keys(val: &Value) -> Vec<String> {
+    let Value::Array(items) = val else {
+        return Vec::new();
+    };
+    if items.len() <= 1 {
+        return Vec::new();
+    }
+    items[1..].iter().filter_map(value_to_string).collect()
+}
+
 /// Parses RESP2 `FT.SEARCH` array: `[total_count, doc_key, [field, val, ...]]`.
 fn parse_ft_search_top1(val: &Value) -> Option<HashMap<String, String>> {
     let Value::Array(items) = val else {
@@ -535,5 +597,16 @@ mod tests {
             fields.get("query_text").map(String::as_str),
             Some("test query")
         );
+    }
+
+    #[test]
+    fn test_parse_ft_search_nocontent_keys() {
+        let val = Value::Array(vec![
+            Value::Int(2),
+            Value::BulkString(b"rag:cache:v2:abc".to_vec()),
+            Value::BulkString(b"rag:cache:v2:def".to_vec()),
+        ]);
+        let keys = parse_ft_search_nocontent_keys(&val);
+        assert_eq!(keys, vec!["rag:cache:v2:abc", "rag:cache:v2:def"]);
     }
 }

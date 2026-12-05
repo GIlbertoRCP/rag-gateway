@@ -14,7 +14,8 @@ use rag_core::RetrievalMode;
 use rag_proto::v1::query_stream_event::Event as StreamEventKind;
 use rag_proto::v1::rag_gateway_client::RagGatewayClient;
 use rag_proto::v1::{
-    DocumentInput, GetMetricsRequest, HealthCheckRequest, IngestRequest, QueryRequest,
+    DeleteDocumentRequest, DocumentInput, GetMetricsRequest, HealthCheckRequest, IngestRequest,
+    PurgeTenantRequest, QueryRequest,
 };
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
@@ -80,6 +81,22 @@ enum Commands {
 
     /// Display live cache hit rate, token savings, and per-stage latency percentiles
     Metrics,
+
+    /// Delete a single document (and its chunks) for a tenant and invalidate that tenant's cache
+    DeleteDoc {
+        doc_id: String,
+        #[arg(short = 't', long, default_value = "default")]
+        tenant: String,
+    },
+
+    /// Erase all documents, chunks, query logs, audits, and cached entries for a tenant (GDPR purge)
+    PurgeTenant {
+        #[arg(short = 't', long)]
+        tenant: String,
+        /// Required confirmation flag to execute destructive tenant purge
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
 
     /// Run a high-concurrency gRPC load test and report RPS + HDR p50/p95/p99 latencies
     Bench {
@@ -354,6 +371,43 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+        }
+
+        Commands::DeleteDoc { doc_id, tenant } => {
+            let resp = client
+                .delete_document(DeleteDocumentRequest {
+                    doc_id: doc_id.clone(),
+                    tenant_id: tenant.clone(),
+                })
+                .await?
+                .into_inner();
+            println!(
+                "DeleteDocument(tenant='{}', doc_id='{}'): deleted={}, chunks_deleted={}, cache_entries_invalidated={}",
+                tenant, doc_id, resp.deleted, resp.chunks_deleted, resp.cache_entries_invalidated
+            );
+        }
+
+        Commands::PurgeTenant { tenant, yes } => {
+            if !yes {
+                anyhow::bail!(
+                    "refusing destructive purge of tenant '{}' without --yes confirmation flag",
+                    tenant
+                );
+            }
+            let resp = client
+                .purge_tenant(PurgeTenantRequest {
+                    tenant_id: tenant.clone(),
+                })
+                .await?
+                .into_inner();
+            println!(
+                "PurgeTenant(tenant='{}'): documents_deleted={}, chunks_deleted={}, query_logs_deleted={}, cache_entries_invalidated={}",
+                tenant,
+                resp.documents_deleted,
+                resp.chunks_deleted,
+                resp.query_logs_deleted,
+                resp.cache_entries_invalidated
+            );
         }
 
         Commands::Metrics => {
